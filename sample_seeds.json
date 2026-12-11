@@ -1,0 +1,16 @@
+[
+  {
+    "seed_id": "SEED-001",
+    "target_week": "2026-W51",
+    "pillar": "AI + Geosciences",
+    "raw_idea": "Why pure black-box deep learning fails on real-world geoscience data without physical and optical constraints.",
+    "core_thesis": "Grounding AI architectures in domain physics makes models more interpretable, generalizable, and data-efficient than brute-force scaling."
+  },
+  {
+    "seed_id": "SEED-002",
+    "target_week": "2026-W51",
+    "pillar": "Personal Development",
+    "raw_idea": "Managing multiple high-stakes engineering projects, research deadlines, and teaching without burning out.",
+    "core_thesis": "Sustainable discipline is not willpower; it is designing repeatable systems that protect deep focus when multiple commitments collide."
+  }
+]

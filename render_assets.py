@@ -1,0 +1,130 @@
+import base64
+from pathlib import Path
+from jinja2 import Environment, FileSystemLoader
+from playwright.sync_api import sync_playwright
+from schemas import ContentAssetPack
+
+BASE_DIR = Path(__file__).resolve().parent
+TEMPLATES_DIR = BASE_DIR / "templates"
+
+
+def _load_avatar_data_uri() -> str:
+    search_dirs = [TEMPLATES_DIR, BASE_DIR]
+    allowed_exts = {".jpg", ".jpeg", ".png", ".webp"}
+    for folder in search_dirs:
+        if not folder.exists():
+            continue
+        for img_path in sorted(folder.iterdir()):
+            if img_path.is_file() and img_path.suffix.lower() in allowed_exts:
+                stem = img_path.stem.lower()
+                if stem.startswith("profile") or stem.startswith("williams"):
+                    mime = "image/png" if img_path.suffix.lower() == ".png" else "image/jpeg"
+                    encoded = base64.b64encode(img_path.read_bytes()).decode("ascii")
+                    print(f"[Avatar] Loaded portrait from: {img_path}")
+                    return f"data:{mime};base64,{encoded}"
+    print(f"[Avatar] WARNING: No profile/Williams image found in {TEMPLATES_DIR} or {BASE_DIR}")
+    return ""
+
+
+def render_pack_to_disk(
+    pack: ContentAssetPack,
+    seed: dict,
+    base_output_dir: str = "output",
+    author_name: str = "Williams Adaji-Agbane",
+    author_handle: str = "@williamsadaji",
+) -> dict:
+    week = seed.get("target_week", "2026-W51")
+    seed_id = seed.get("seed_id", "SEED")
+    folder_name = f"{week}_{seed_id}_{pack.slug}"
+    out_dir = Path(base_output_dir) / folder_name
+    ig_dir = out_dir / "03_instagram_slides"
+    ig_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Save structured JSON source of truth
+    json_path = out_dir / "00_asset_pack.json"
+    json_path.write_text(pack.model_dump_json(indent=2), encoding="utf-8")
+
+    # 2. Save LinkedIn Post
+    li_path = out_dir / "01_linkedin_post.md"
+    li_path.write_text(pack.linkedin_post.strip() + "\n", encoding="utf-8")
+
+    # 3. Save Instagram Caption
+    ig_cap_path = out_dir / "03_instagram_caption.txt"
+    ig_cap_path.write_text(pack.instagram_caption.strip() + "\n", encoding="utf-8")
+
+    # 4. Save X Thread
+    x_path = out_dir / "04_x_thread.txt"
+    x_formatted = "\n\n---\n\n".join(
+        [f"[{idx + 1}/{len(pack.x_thread)}] {tweet}" for idx, tweet in enumerate(pack.x_thread)]
+    )
+    x_path.write_text(x_formatted + "\n", encoding="utf-8")
+
+    # 5. Save Teleprompter Video Script
+    script_path = out_dir / "05_video_script.md"
+    lines = [
+        f"# Teleprompter Script: {pack.hook_title}",
+        f"**Pillar:** {seed.get('pillar', '')} | **Seed:** {seed_id}\n",
+        "---\n",
+    ]
+    for seg in pack.video_script_segments:
+        lines.append(f"### {seg.timestamp_hint} — `{seg.visual_cue}`")
+        lines.append(f"{seg.spoken_line}\n")
+    script_path.write_text("\n".join(lines), encoding="utf-8")
+
+    # 6. Render HTML -> Multi-page LinkedIn PDF + Instagram JPEGs (Instagram Graph API requires JPEG)
+    env = Environment(loader=FileSystemLoader(str(TEMPLATES_DIR)))
+    template = env.get_template("carousel_slide.html")
+    avatar_uri = _load_avatar_data_uri()
+
+    slides_dicts = [s.model_dump() for s in pack.carousel_slides]
+    full_html = template.render(
+        slides=slides_dicts,
+        pillar=seed.get("pillar", "AI + Geosciences"),
+        total_slides=len(slides_dicts),
+        author_name=author_name,
+        author_handle=author_handle,
+        author_avatar_uri=avatar_uri,
+    )
+
+    pdf_path = out_dir / "02_linkedin_carousel.pdf"
+    slide_files = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1080, "height": 1350})
+        page.set_content(full_html, wait_until="networkidle")
+        page.pdf(
+            path=str(pdf_path),
+            width="1080px",
+            height="1350px",
+            print_background=True,
+            margin={"top": "0px", "right": "0px", "bottom": "0px", "left": "0px"},
+        )
+
+        for s_dict in slides_dicts:
+            single_html = template.render(
+                slides=[s_dict],
+                pillar=seed.get("pillar", "AI + Geosciences"),
+                total_slides=len(slides_dicts),
+                author_name=author_name,
+                author_handle=author_handle,
+                author_avatar_uri=avatar_uri,
+            )
+            page.set_content(single_html, wait_until="networkidle")
+            jpg_path = ig_dir / f"slide_{s_dict['slide_number']:02d}.jpg"
+            page.screenshot(
+                path=str(jpg_path),
+                type="jpeg",
+                quality=92,
+                clip={"x": 0, "y": 0, "width": 1080, "height": 1350},
+            )
+            slide_files.append(str(jpg_path))
+
+        browser.close()
+
+    return {
+        "folder": str(out_dir),
+        "pdf_path": str(pdf_path),
+        "script_path": str(script_path),
+        "ig_slides_dir": str(ig_dir),
+        "slide_files": slide_files,
+    }
