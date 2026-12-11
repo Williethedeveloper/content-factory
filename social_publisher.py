@@ -1,0 +1,212 @@
+import json
+import os
+import time
+from pathlib import Path
+import requests
+from requests_oauthlib import OAuth1
+
+
+def publish_to_webhook(payload: dict) -> dict:
+    webhook_url = os.getenv("PUBLISH_WEBHOOK_URL", "").strip()
+    if not webhook_url:
+        return {"status": "skipped", "reason": "PUBLISH_WEBHOOK_URL not configured"}
+    resp = requests.post(webhook_url, json=payload, timeout=30)
+    if resp.ok:
+        return {"status": "sent", "code": resp.status_code}
+    return {"status": "error", "code": resp.status_code, "detail": resp.text[:300]}
+
+
+def publish_to_linkedin(commentary: str, pdf_path: str, title: str) -> dict:
+    token = os.getenv("LINKEDIN_ACCESS_TOKEN", "").strip()
+    person_urn = os.getenv("LINKEDIN_PERSON_URN", "").strip()
+    api_version = os.getenv("LINKEDIN_API_VERSION", "202611").strip()
+    if not token or not person_urn:
+        return {"status": "skipped", "reason": "LINKEDIN_ACCESS_TOKEN or LINKEDIN_PERSON_URN not set"}
+
+    if not person_urn.startswith("urn:li:"):
+        person_urn = f"urn:li:person:{person_urn}"
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Linkedin-Version": api_version,
+        "X-Restli-Protocol-Version": "2.0.0",
+        "Content-Type": "application/json",
+    }
+
+    # Step 1: Initialize PDF document upload
+    init_resp = requests.post(
+        "https://api.linkedin.com/rest/documents?action=initializeUpload",
+        headers=headers,
+        json={"initializeUploadRequest": {"owner": person_urn}},
+        timeout=30,
+    )
+    if not init_resp.ok:
+        return {"status": "error", "step": "initializeUpload", "detail": init_resp.text[:300]}
+
+    value = init_resp.json().get("value", {})
+    upload_url = value["uploadUrl"]
+    doc_urn = value["document"]
+
+    # Step 2: Upload binary PDF bytes
+    pdf_bytes = Path(pdf_path).read_bytes()
+    put_resp = requests.put(
+        upload_url,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/pdf"},
+        data=pdf_bytes,
+        timeout=60,
+    )
+    if not put_resp.ok:
+        return {"status": "error", "step": "uploadPdf", "detail": put_resp.text[:300]}
+
+    # Step 3: Publish carousel post referencing the document URN
+    post_body = {
+        "author": person_urn,
+        "commentary": commentary,
+        "visibility": "PUBLIC",
+        "distribution": {
+            "feedDistribution": "MAIN_FEED",
+            "targetEntities": [],
+            "thirdPartyDistributionChannels": [],
+        },
+        "content": {
+            "media": {
+                "title": title[:120],
+                "id": doc_urn,
+            }
+        },
+        "lifecycleState": "PUBLISHED",
+        "isReshareDisabledByAuthor": False,
+    }
+    post_resp = requests.post(
+        "https://api.linkedin.com/rest/posts",
+        headers=headers,
+        json=post_body,
+        timeout=30,
+    )
+    if post_resp.ok:
+        return {"status": "published", "post_id": post_resp.headers.get("x-restli-id", "")}
+    return {"status": "error", "step": "createPost", "detail": post_resp.text[:300]}
+
+
+def publish_to_instagram_carousel(caption: str, slide_urls: list[str]) -> dict:
+    token = os.getenv("INSTAGRAM_ACCESS_TOKEN", "").strip()
+    ig_user_id = os.getenv("INSTAGRAM_USER_ID", "").strip()
+    graph_ver = os.getenv("INSTAGRAM_GRAPH_VERSION", "v26.0").strip()
+    if not token or not ig_user_id:
+        return {"status": "skipped", "reason": "INSTAGRAM_ACCESS_TOKEN or INSTAGRAM_USER_ID not set"}
+    if len(slide_urls) < 2:
+        return {"status": "skipped", "reason": "Need at least 2 public slide URLs for IG carousel"}
+
+    base = f"https://graph.facebook.com/{graph_ver}/{ig_user_id}"
+    child_ids = []
+
+    # Step 1: Create child containers for each slide JPEG
+    for url in slide_urls[:10]:
+        r = requests.post(
+            f"{base}/media",
+            data={
+                "image_url": url,
+                "is_carousel_item": "true",
+                "access_token": token,
+            },
+            timeout=30,
+        )
+        if not r.ok:
+            return {"status": "error", "step": "child_container", "detail": r.text[:300]}
+        child_ids.append(r.json()["id"])
+
+    # Step 2: Poll child containers until FINISHED
+    for cid in child_ids:
+        for _ in range(12):
+            st = requests.get(
+                f"https://graph.facebook.com/{graph_ver}/{cid}",
+                params={"fields": "status_code", "access_token": token},
+                timeout=15,
+            ).json()
+            if st.get("status_code") == "FINISHED":
+                break
+            if st.get("status_code") == "ERROR":
+                return {"status": "error", "step": "child_processing", "detail": str(st)}
+            time.sleep(2)
+
+    # Step 3: Create parent CAROUSEL container
+    parent_resp = requests.post(
+        f"{base}/media",
+        data={
+            "media_type": "CAROUSEL",
+            "children": ",".join(child_ids),
+            "caption": caption,
+            "access_token": token,
+        },
+        timeout=30,
+    )
+    if not parent_resp.ok:
+        return {"status": "error", "step": "parent_container", "detail": parent_resp.text[:300]}
+    parent_id = parent_resp.json()["id"]
+
+    # Step 4: Publish parent container
+    pub_resp = requests.post(
+        f"{base}/media_publish",
+        data={"creation_id": parent_id, "access_token": token},
+        timeout=30,
+    )
+    if pub_resp.ok:
+        return {"status": "published", "media_id": pub_resp.json().get("id", "")}
+    return {"status": "error", "step": "media_publish", "detail": pub_resp.text[:300]}
+
+
+def publish_to_x_thread(tweets: list[str]) -> dict:
+    api_key = os.getenv("X_API_KEY", "").strip()
+    api_secret = os.getenv("X_API_SECRET", "").strip()
+    access_token = os.getenv("X_ACCESS_TOKEN", "").strip()
+    access_secret = os.getenv("X_ACCESS_TOKEN_SECRET", "").strip()
+    if not all([api_key, api_secret, access_token, access_secret]):
+        return {"status": "skipped", "reason": "X API OAuth 1.0a credentials not set"}
+
+    auth = OAuth1(api_key, api_secret, access_token, access_secret)
+    url = "https://api.twitter.com/2/tweets"
+    prev_id = None
+    posted_ids = []
+
+    for tweet_text in tweets:
+        body = {"text": tweet_text[:280]}
+        if prev_id:
+            body["reply"] = {"in_reply_to_tweet_id": prev_id}
+        resp = requests.post(url, auth=auth, json=body, timeout=20)
+        if not resp.ok:
+            return {"status": "error", "posted_so_far": posted_ids, "detail": resp.text[:300]}
+        prev_id = resp.json()["data"]["id"]
+        posted_ids.append(prev_id)
+        time.sleep(1)
+
+    return {"status": "published", "tweet_ids": posted_ids}
+
+
+def dispatch_asset_everywhere(asset_payload: dict) -> dict:
+    """
+    Dispatches an asset pack to any configured publishing destinations:
+    - Webhook (Make/n8n/Metricool/Buffer/Upload-Post)
+    - LinkedIn Posts + Documents API
+    - Instagram Graph API Carousel
+    - X API v2 Thread
+    """
+    results = {}
+    results["webhook"] = publish_to_webhook(asset_payload)
+
+    if asset_payload.get("pdf_path") and Path(asset_payload["pdf_path"]).exists():
+        results["linkedin"] = publish_to_linkedin(
+            commentary=asset_payload["linkedin_post"],
+            pdf_path=asset_payload["pdf_path"],
+            title=asset_payload.get("hook_title", "Thought Leadership Carousel"),
+        )
+    else:
+        results["linkedin"] = {"status": "skipped", "reason": "Local PDF file not present on runner"}
+
+    results["instagram"] = publish_to_instagram_carousel(
+        caption=asset_payload["instagram_caption"],
+        slide_urls=asset_payload.get("slide_direct_urls", []),
+    )
+
+    results["x"] = publish_to_x_thread(asset_payload.get("x_thread", []))
+    print("[Publisher] Dispatch summary:", json.dumps(results))
+    return results
