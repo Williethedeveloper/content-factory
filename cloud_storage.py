@@ -1,7 +1,9 @@
 import os
 from pathlib import Path
+import requests
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
@@ -15,70 +17,88 @@ def _get_drive_service():
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
 
-def _create_subfolder(service, name: str, parent_id: str | None) -> str:
-    metadata = {"name": name, "mimeType": "application/vnd.google-apps.folder"}
-    if parent_id:
-        metadata["parents"] = [parent_id]
-    folder = service.files().create(body=metadata, fields="id").execute()
-    return folder["id"]
-
-
-def _upload_public_file(service, local_path: Path, parent_id: str, mime_type: str) -> dict:
-    metadata = {"name": local_path.name, "parents": [parent_id]}
-    media = MediaFileUpload(str(local_path), mimetype=mime_type, resumable=True)
-    uploaded = (
-        service.files()
-        .create(body=metadata, media_body=media, fields="id, webViewLink")
-        .execute()
-    )
-    file_id = uploaded["id"]
-    service.permissions().create(
-        fileId=file_id,
-        body={"type": "anyone", "role": "reader"},
-    ).execute()
-    return {
-        "id": file_id,
-        "view_url": uploaded.get("webViewLink", f"https://drive.google.com/file/d/{file_id}/view"),
-        "direct_url": f"https://drive.google.com/uc?export=download&id={file_id}",
-    }
-
-
-def upload_pack_to_drive(paths: dict) -> dict:
-    """
-    Uploads the rendered LinkedIn PDF and Instagram JPEG slides to Google Drive and returns
-    public HTTPS direct download URLs (required by Instagram Graph API & remote review).
-    """
-    service = _get_drive_service()
-    if service is None:
-        print("[Drive] Skipped cloud upload (no service_account.json found).")
-        return {"folder_url": "", "pdf_direct_url": "", "slide_direct_urls": []}
-
-    root_parent = os.getenv("GOOGLE_DRIVE_FOLDER_ID", "").strip() or None
-    pack_name = Path(paths["folder"]).name
-    pack_folder_id = _create_subfolder(service, pack_name, root_parent)
-
-    pdf_info = _upload_public_file(
-        service,
-        Path(paths["pdf_path"]),
-        pack_folder_id,
-        "application/pdf",
-    )
-
-    slide_urls = []
-    for slide_path_str in sorted(paths.get("slide_files", [])):
-        s_info = _upload_public_file(
-            service,
-            Path(slide_path_str),
-            pack_folder_id,
-            "image/jpeg",
+def _upload_to_imgbb(local_path: Path, api_key: str) -> str:
+    with local_path.open("rb") as f:
+        resp = requests.post(
+            "https://api.imgbb.com/1/upload",
+            params={"key": api_key},
+            files={"image": f},
+            timeout=30,
         )
-        slide_urls.append(s_info["direct_url"])
+    resp.raise_for_status()
+    return resp.json()["data"]["url"]
 
-    folder_url = f"https://drive.google.com/drive/folders/{pack_folder_id}"
-    print(f"[Drive] Uploaded PDF + {len(slide_urls)} slides to: {folder_url}")
+
+def _upload_to_drive_shared(paths: dict) -> dict:
+    service = _get_drive_service()
+    root_parent = os.getenv("GOOGLE_DRIVE_FOLDER_ID", "").strip()
+    if service is None or not root_parent:
+        return {}
+
+    pack_name = Path(paths["folder"]).name
+    folder = service.files().create(
+        body={
+            "name": pack_name,
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": [root_parent],
+        },
+        fields="id",
+        supportsAllDrives=True,
+    ).execute()
+    pack_folder_id = folder["id"]
+
+    def _put(local_path: Path, mime_type: str) -> dict:
+        media = MediaFileUpload(str(local_path), mimetype=mime_type, resumable=True)
+        up = service.files().create(
+            body={"name": local_path.name, "parents": [pack_folder_id]},
+            media_body=media,
+            fields="id, webViewLink",
+            supportsAllDrives=True,
+        ).execute()
+        fid = up["id"]
+        service.permissions().create(
+            fileId=fid,
+            body={"type": "anyone", "role": "reader"},
+            supportsAllDrives=True,
+        ).execute()
+        return {
+            "view_url": up.get("webViewLink", f"https://drive.google.com/file/d/{fid}/view"),
+            "direct_url": f"https://drive.google.com/uc?export=download&id={fid}",
+        }
+
+    pdf_info = _put(Path(paths["pdf_path"]), "application/pdf")
+    slide_urls = [_put(Path(s), "image/jpeg")["direct_url"] for s in sorted(paths.get("slide_files", []))]
     return {
-        "folder_url": folder_url,
+        "folder_url": f"https://drive.google.com/drive/folders/{pack_folder_id}",
         "pdf_view_url": pdf_info["view_url"],
         "pdf_direct_url": pdf_info["direct_url"],
         "slide_direct_urls": slide_urls,
     }
+
+
+def upload_pack_to_drive(paths: dict) -> dict:
+    result = {"folder_url": "", "pdf_view_url": "", "pdf_direct_url": "", "slide_direct_urls": []}
+
+    imgbb_key = os.getenv("IMGBB_API_KEY", "").strip()
+    if imgbb_key:
+        try:
+            slide_urls = [
+                _upload_to_imgbb(Path(s), imgbb_key)
+                for s in sorted(paths.get("slide_files", []))
+            ]
+            result["slide_direct_urls"] = slide_urls
+            print(f"[ImgBB] Uploaded {len(slide_urls)} public slide JPEGs for Instagram.")
+        except Exception as e:
+            print(f"[ImgBB] Upload warning: {e}")
+
+    try:
+        drive_res = _upload_to_drive_shared(paths)
+        if drive_res:
+            result.update({k: v for k, v in drive_res.items() if v})
+            print(f"[Drive] Uploaded pack to Shared Drive: {result['folder_url']}")
+    except HttpError as e:
+        print(f"[Drive] Skipped binary upload (personal service accounts have 0 Drive quota): {e.reason}")
+    except Exception as e:
+        print(f"[Drive] Skipped upload: {e}")
+
+    return result
