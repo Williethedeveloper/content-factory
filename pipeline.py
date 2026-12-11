@@ -1,8 +1,10 @@
 import argparse
 import os
+import time
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from google.genai.errors import APIError
 
 from prompts import SYSTEM_INSTRUCTION, build_generation_prompt
 from schemas import ContentAssetPack
@@ -18,34 +20,63 @@ from telegram_notifier import send_recording_prompt
 from fallback_video import build_faceless_slide_reel
 from social_publisher import dispatch_asset_everywhere
 
+EXCLUDED_KEYWORDS = ("omni", "image", "audio", "tts", "exp")
 
-def resolve_default_model(client: genai.Client) -> str:
+
+def get_candidate_models(client: genai.Client) -> list[str]:
     configured = os.getenv("GEMINI_MODEL", "").strip()
-    if configured:
-        return configured
-    candidates = [
+    models = [
         m.name.replace("models/", "")
         for m in client.models.list()
-        if "generateContent" in (m.supported_actions or []) and "flash" in m.name.lower()
+        if "generateContent" in (m.supported_actions or [])
+        and "flash" in m.name.lower()
+        and not any(word in m.name.lower() for word in EXCLUDED_KEYWORDS)
     ]
-    if not candidates:
-        raise RuntimeError("No active Flash models found on this API key.")
-    return sorted(candidates)[-1]
+    standard = sorted([m for m in models if "lite" not in m.lower()], reverse=True)
+    lite = sorted([m for m in models if "lite" in m.lower()], reverse=True)
+    ranked = standard + lite
+
+    if configured:
+        return [configured] + [m for m in ranked if m != configured]
+    if not ranked:
+        raise RuntimeError("No eligible text-generation Flash models found on this API key.")
+    return ranked
 
 
-def generate_content_pack(client: genai.Client, model_name: str, seed: dict) -> ContentAssetPack:
+def generate_content_pack(
+    client: genai.Client, candidate_models: list[str], seed: dict
+) -> tuple[ContentAssetPack, str]:
     prompt = build_generation_prompt(seed)
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            response_mime_type="application/json",
-            response_schema=ContentAssetPack,
-            temperature=0.7,
-        ),
-    )
-    return response.parsed
+    last_err = None
+
+    for model_name in candidate_models:
+        for attempt in range(1, 4):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYSTEM_INSTRUCTION,
+                        response_mime_type="application/json",
+                        response_schema=ContentAssetPack,
+                        temperature=0.7,
+                    ),
+                )
+                return response.parsed, model_name
+            except APIError as e:
+                if e.code in (429, 500, 502, 503, 504):
+                    last_err = e
+                    wait_sec = 4 * attempt
+                    print(
+                        f"[Retry/Fallback] {model_name} returned HTTP {e.code} "
+                        f"(attempt {attempt}/3). Waiting {wait_sec}s..."
+                    )
+                    time.sleep(wait_sec)
+                    continue
+                raise
+        print(f"[Model Fallback] Switching away from {model_name} after repeated transient errors...")
+
+    raise RuntimeError(f"All candidate Gemini models were temporarily unavailable. Last error: {last_err}")
 
 
 def process_approved_sheet_rows():
@@ -92,8 +123,8 @@ def main():
         raise RuntimeError("Missing GEMINI_API_KEY in environment / .env.")
 
     client = genai.Client(api_key=api_key)
-    model_name = resolve_default_model(client)
-    print(f"Using Gemini model: {model_name}")
+    candidate_models = get_candidate_models(client)
+    print(f"Candidate Gemini models ({len(candidate_models)} available)")
 
     author_name = os.getenv("AUTHOR_NAME", "Williams Adaji-Agbane")
     author_handle = os.getenv("AUTHOR_HANDLE", "@williamsadaji")
@@ -102,9 +133,10 @@ def main():
     seeds = fetch_queued_seeds(use_local=args.local)
     if seeds:
         print(f"Found {len(seeds)} queued seed(s). Starting generation...")
-        for seed in seeds:
+        for idx, seed in enumerate(seeds):
             print(f"\n--- Processing {seed.get('seed_id')}: {seed.get('pillar')} ---")
-            pack = generate_content_pack(client, model_name, seed)
+            pack, used_model = generate_content_pack(client, candidate_models, seed)
+            print(f"[Generated] Built pack using {used_model}")
             paths = render_pack_to_disk(
                 pack=pack,
                 seed=seed,
@@ -137,6 +169,9 @@ def main():
                 push_generated_asset(seed, pack, paths, drive_info, approval_status="Needs Review", use_local=args.local)
 
             send_recording_prompt(pack, seed, paths, drive_info)
+
+            if idx < len(seeds) - 1:
+                time.sleep(5)
     else:
         print("No 'Queued' seeds found in Topic_Queue.")
 
