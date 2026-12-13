@@ -1,137 +1,255 @@
 import json
 import os
-from datetime import datetime, timezone
+import re
 from pathlib import Path
 import gspread
-from google.oauth2.service_account import Credentials
-from schemas import ContentAssetPack
 
-SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive",
+DEFAULT_STAGING_HEADERS = [
+    "Asset_ID",
+    "Seed_ID",
+    "Target_Week",
+    "Pillar",
+    "Hook_Title",
+    "LinkedIn_Post",
+    "Instagram_Caption",
+    "X_Thread",
+    "PDF_Ref",
+    "Approval_Status",
+    "Slide_Direct_URLs",
 ]
 
 
-def _get_client():
-    creds_path = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "service_account.json")
+def _normalize_key(header: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(header).strip().lower()).strip("_")
+
+
+def _open_spreadsheet():
     sheet_id = os.getenv("GOOGLE_SHEET_ID", "").strip()
-    if not sheet_id or not Path(creds_path).exists():
-        return None, None
-    creds = Credentials.from_service_account_file(creds_path, scopes=SCOPES)
-    gc = gspread.authorize(creds)
-    return gc, gc.open_by_key(sheet_id)
+    sa_path = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    if not sheet_id:
+        raise RuntimeError("Missing GOOGLE_SHEET_ID in environment.")
+    if not sa_path or not os.path.exists(sa_path):
+        raise RuntimeError(f"Service account JSON not found at: {sa_path}")
+    gc = gspread.service_account(filename=sa_path)
+    return gc.open_by_key(sheet_id)
+
+
+def _get_first(row_map: dict, *aliases: str, default: str = "") -> str:
+    for alias in aliases:
+        val = row_map.get(alias)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return default
+
+
+def _parse_str_list(raw_val: str, split_pattern: str = r"[\n,]+") -> list[str]:
+    text = str(raw_val or "").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except json.JSONDecodeError:
+            pass
+    return [part.strip() for part in re.split(split_pattern, text) if part.strip()]
+
+
+def _next_asset_id(existing_ids: list[str]) -> str:
+    max_num = 0
+    for val in existing_ids:
+        match = re.search(r"ASSET-(\d+)", str(val), re.IGNORECASE)
+        if match:
+            max_num = max(max_num, int(match.group(1)))
+    return f"ASSET-{max_num + 1:03d}"
 
 
 def fetch_queued_seeds(use_local: bool = False) -> list[dict]:
     if use_local:
-        return json.loads(Path("sample_seeds.json").read_text(encoding="utf-8"))
+        local_path = Path("sample_seeds.json")
+        if not local_path.exists():
+            return []
+        data = json.loads(local_path.read_text(encoding="utf-8"))
+        seeds = data.get("seeds", data) if isinstance(data, dict) else data
+        return [
+            s for s in seeds
+            if str(s.get("status", "Queued")).strip().lower() == "queued"
+        ]
 
-    _, sh = _get_client()
-    if sh is None:
-        print("[Sheets] No service_account.json or GOOGLE_SHEET_ID found; falling back to sample_seeds.json.")
-        return json.loads(Path("sample_seeds.json").read_text(encoding="utf-8"))
-
+    sh = _open_spreadsheet()
     ws = sh.worksheet("Topic_Queue")
-    records = ws.get_all_records()
+    all_values = ws.get_all_values()
+    if len(all_values) < 2:
+        return []
+
+    norm_headers = [_normalize_key(h) for h in all_values[0]]
     queued = []
-    for idx, row in enumerate(records, start=2):
-        if str(row.get("Status", "")).strip().lower() == "queued":
-            queued.append({
-                "row_idx": idx,
-                "seed_id": row.get("Seed_ID", f"SEED-{idx}"),
-                "target_week": row.get("Target_Week", "2026-W51"),
-                "pillar": row.get("Pillar", "AI + Geosciences"),
-                "raw_idea": row.get("Raw_Idea_or_Link", ""),
-                "core_thesis": row.get("Core_Thesis_Angle", ""),
-            })
+    for row_idx, row in enumerate(all_values[1:], start=2):
+        padded = row + [""] * (len(norm_headers) - len(row))
+        row_map = dict(zip(norm_headers, padded))
+        status = _get_first(row_map, "status", "queue_status")
+        if status.lower() != "queued":
+            continue
+
+        seed = dict(row_map)
+        seed["row_idx"] = row_idx
+        seed["seed_id"] = _get_first(row_map, "seed_id", "id", default=f"SEED-{row_idx - 1:03d}")
+        seed["target_week"] = _get_first(row_map, "target_week", "week")
+        seed["pillar"] = _get_first(row_map, "pillar", "category", default="Applied AI Engineering")
+        seed["topic"] = _get_first(row_map, "topic", "title", "core_topic", "subject")
+        seed["angle"] = _get_first(row_map, "angle", "thesis", "core_thesis", "notes")
+        queued.append(seed)
+
     return queued
+
+
+def _mark_topic_seed_processed(sh, seed_id: str, new_status: str = "Generated") -> None:
+    if not seed_id:
+        return
+    try:
+        ws = sh.worksheet("Topic_Queue")
+        all_values = ws.get_all_values()
+        if len(all_values) < 2:
+            return
+        norm_headers = [_normalize_key(h) for h in all_values[0]]
+        seed_col = next((i for i, h in enumerate(norm_headers) if h in {"seed_id", "id"}), None)
+        status_col = next((i for i, h in enumerate(norm_headers) if h in {"status", "queue_status"}), None)
+        if seed_col is None or status_col is None:
+            return
+
+        for row_idx, row in enumerate(all_values[1:], start=2):
+            cell_seed = row[seed_col].strip() if seed_col < len(row) else ""
+            cell_status = row[status_col].strip().lower() if status_col < len(row) else ""
+            if cell_seed == seed_id and cell_status == "queued":
+                ws.update_cell(row_idx, status_col + 1, new_status)
+                break
+    except Exception as exc:
+        print(f"[Sheets] Warning: could not update Topic_Queue status for {seed_id}: {exc}")
 
 
 def push_generated_asset(
     seed: dict,
-    pack: ContentAssetPack,
+    pack,
     paths: dict,
     drive_info: dict,
     approval_status: str = "Needs Review",
     use_local: bool = False,
-) -> int | None:
+) -> str:
+    slide_urls = drive_info.get("slide_direct_urls", []) if isinstance(drive_info, dict) else []
+    pdf_ref = (
+        (drive_info.get("pdf_view_url") if isinstance(drive_info, dict) else "")
+        or paths.get("pdf_path", "")
+    )
+    x_thread_list = getattr(pack, "x_thread", []) or []
+
     if use_local:
-        return None
-    _, sh = _get_client()
-    if sh is None:
-        return None
+        print(f"[Sheets/Local] Staged {seed.get('seed_id')} (status={approval_status}, slides={len(slide_urls)}).")
+        return "ASSET-LOCAL"
 
-    cloud_folder = drive_info.get("folder_url") or paths["folder"]
-    if "row_idx" in seed:
-        q_ws = sh.worksheet("Topic_Queue")
-        q_ws.update_cell(seed["row_idx"], 6, "Generated")
-        q_ws.update_cell(seed["row_idx"], 8, cloud_folder)
+    sh = _open_spreadsheet()
+    ws = sh.worksheet("Staging_Review_Hub")
+    all_values = ws.get_all_values()
 
-    s_ws = sh.worksheet("Staging_Review_Hub")
-    existing = s_ws.get_all_values()
-    new_row_idx = len(existing) + 1
-    asset_num = max(1, len(existing) - 4)
-    asset_id = f"ASSET-{asset_num:03d}"
+    if not all_values or not any(cell.strip() for cell in all_values[0]):
+        raw_headers = list(DEFAULT_STAGING_HEADERS)
+        ws.update([raw_headers], range_name="A1")
+        all_values = [raw_headers]
+    else:
+        raw_headers = list(all_values[0])
 
-    x_joined = "\n---\n".join(pack.x_thread)
-    pdf_ref = drive_info.get("pdf_view_url") or paths["pdf_path"]
-    # Store JSON metadata in Script column footer or keep clean path + drive links
-    script_ref = f"{paths['script_path']} | Drive: {cloud_folder}"
+    norm_headers = [_normalize_key(h) for h in raw_headers]
+    if "slide_direct_urls" not in norm_headers:
+        raw_headers.append("Slide_Direct_URLs")
+        norm_headers.append("slide_direct_urls")
+        ws.update_cell(1, len(raw_headers), "Slide_Direct_URLs")
 
-    s_ws.append_row([
-        asset_id,
-        seed.get("seed_id", ""),
-        seed.get("target_week", ""),
-        seed.get("pillar", ""),
-        pack.hook_title,
-        pack.linkedin_post,
-        pdf_ref,
-        pack.instagram_caption,
-        x_joined,
-        script_ref,
-        approval_status,
-        "",
-    ])
+    asset_col = next((i for i, h in enumerate(norm_headers) if h in {"asset_id", "id"}), 0)
+    existing_ids = [r[asset_col] for r in all_values[1:] if asset_col < len(r)]
+    asset_id = _next_asset_id(existing_ids)
+
+    field_values = {
+        "asset_id": asset_id,
+        "id": asset_id,
+        "seed_id": str(seed.get("seed_id", "")),
+        "target_week": str(seed.get("target_week", "")),
+        "week": str(seed.get("target_week", "")),
+        "pillar": str(seed.get("pillar", "")),
+        "hook_title": str(getattr(pack, "hook_title", "")),
+        "title": str(getattr(pack, "hook_title", "")),
+        "linkedin_post": str(getattr(pack, "linkedin_post", "")),
+        "instagram_caption": str(getattr(pack, "instagram_caption", "")),
+        "x_thread": json.dumps(x_thread_list, ensure_ascii=False),
+        "pdf_ref": str(pdf_ref),
+        "pdf_url": str(pdf_ref),
+        "drive_url": str(pdf_ref),
+        "folder_url": str(drive_info.get("folder_url", "")) if isinstance(drive_info, dict) else "",
+        "approval_status": approval_status,
+        "status": approval_status,
+        "slide_direct_urls": json.dumps(slide_urls) if slide_urls else "",
+    }
+
+    new_row = [field_values.get(norm_h, "") for norm_h in norm_headers]
+    ws.append_row(new_row, value_input_option="USER_ENTERED")
+    new_row_idx = len(all_values) + 1
+
+    _mark_topic_seed_processed(sh, str(seed.get("seed_id", "")), new_status="Generated")
     print(f"[Sheets] Synced {asset_id} to Staging_Review_Hub (row {new_row_idx}, status={approval_status}).")
-    return new_row_idx
+    return asset_id
 
 
 def fetch_approved_staging_rows() -> list[dict]:
-    """
-    Reads Staging_Review_Hub rows (starting at row 6) where Approval_Status == 'Approved'.
-    """
-    _, sh = _get_client()
-    if sh is None:
+    sh = _open_spreadsheet()
+    ws = sh.worksheet("Staging_Review_Hub")
+    all_values = ws.get_all_values()
+    if len(all_values) < 2:
         return []
-    s_ws = sh.worksheet("Staging_Review_Hub")
-    rows = s_ws.get_all_values()
+
+    norm_headers = [_normalize_key(h) for h in all_values[0]]
     approved = []
-    for row_idx in range(6, len(rows) + 1):
-        row = rows[row_idx - 1]
-        if len(row) >= 11 and row[10].strip().lower() == "approved":
-            x_raw = row[8] if len(row) > 8 else ""
-            tweets = [t.strip() for t in x_raw.split("---") if t.strip()]
-            approved.append({
-                "row_idx": row_idx,
-                "asset_id": row[0],
-                "seed_id": row[1],
-                "target_week": row[2],
-                "pillar": row[3],
-                "hook_title": row[4],
-                "linkedin_post": row[5],
-                "pdf_ref": row[6],
-                "instagram_caption": row[7],
-                "x_thread": tweets,
-                "script_ref": row[9],
-            })
+
+    for row_idx, row in enumerate(all_values[1:], start=2):
+        padded = row + [""] * (len(norm_headers) - len(row))
+        row_map = dict(zip(norm_headers, padded))
+        status = _get_first(row_map, "approval_status", "status")
+        if status.lower() != "approved":
+            continue
+
+        raw_x = _get_first(row_map, "x_thread", "twitter_thread")
+        x_thread = _parse_str_list(raw_x, split_pattern=r"\n---+\n|\n\n+")
+
+        raw_slides = _get_first(row_map, "slide_direct_urls", "slide_urls", "instagram_slides")
+        slide_direct_urls = [
+            u for u in _parse_str_list(raw_slides, split_pattern=r"[\s,]+")
+            if u.startswith("http")
+        ]
+
+        approved.append({
+            "row_idx": row_idx,
+            "asset_id": _get_first(row_map, "asset_id", "id", default=f"ROW-{row_idx}"),
+            "seed_id": _get_first(row_map, "seed_id"),
+            "target_week": _get_first(row_map, "target_week", "week"),
+            "pillar": _get_first(row_map, "pillar"),
+            "hook_title": _get_first(row_map, "hook_title", "title"),
+            "linkedin_post": _get_first(row_map, "linkedin_post"),
+            "instagram_caption": _get_first(row_map, "instagram_caption"),
+            "x_thread": x_thread,
+            "pdf_ref": _get_first(row_map, "pdf_ref", "pdf_url", "drive_url"),
+            "slide_direct_urls": slide_direct_urls,
+        })
+
     return approved
 
 
-def mark_staging_row_published(row_idx: int):
-    _, sh = _get_client()
-    if sh is None:
-        return
-    s_ws = sh.worksheet("Staging_Review_Hub")
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    s_ws.update_cell(row_idx, 11, "Published")
-    s_ws.update_cell(row_idx, 12, today)
+def mark_staging_row_published(row_idx: int, status_text: str = "Published") -> None:
+    sh = _open_spreadsheet()
+    ws = sh.worksheet("Staging_Review_Hub")
+    headers = ws.row_values(1)
+    norm_headers = [_normalize_key(h) for h in headers]
+    status_col = next(
+        (i for i, h in enumerate(norm_headers) if h in {"approval_status", "status"}),
+        None,
+    )
+    if status_col is None:
+        raise RuntimeError("Could not find Approval_Status or Status column in Staging_Review_Hub.")
+    ws.update_cell(row_idx, status_col + 1, status_text)
