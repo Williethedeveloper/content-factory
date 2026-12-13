@@ -1,9 +1,56 @@
 import json
 import os
+import re
 import time
 from pathlib import Path
 import requests
 from requests_oauthlib import OAuth1
+
+PILLAR_DEFAULT_HASHTAGS = {
+    "AI + Geosciences": ["#GeoAI", "#Geoscience", "#RemoteSensing", "#MachineLearning", "#EarthObservation"],
+    "Applied AI Engineering": ["#AppliedAI", "#MachineLearning", "#AIEngineering", "#MLOps", "#LLMOps"],
+    "Personal Development": ["#CareerGrowth", "#DeepWork", "#SystemsThinking", "#EngineeringMindset", "#Execution"],
+    "Whole-Self Identity": ["#Leadership", "#PurposeDriven", "#BuilderMindset", "#Growth", "#Authenticity"],
+}
+
+_HASHTAG_RE = re.compile(r"(?<!\w)#[A-Za-z][A-Za-z0-9_]*")
+_LITTLE_TEXT_RESERVED_RE = re.compile(r"([\\|{}@\[\]()<>*_~]|#(?![A-Za-z0-9_]))")
+
+
+def _escape_linkedin_little_text(text: str) -> str:
+    """Escape LinkedIn Little Text Format reserved characters without breaking clickable #hashtags."""
+    return _LITTLE_TEXT_RESERVED_RE.sub(lambda m: f"\\{m.group(1)}", text)
+
+
+def _ensure_linkedin_hashtags(
+    commentary: str,
+    trending_hashtags: list[str] | None = None,
+    fallback_caption: str = "",
+    pillar: str = "",
+    max_tags: int = 5,
+) -> str:
+    body = (commentary or "").strip()
+    existing = _HASHTAG_RE.findall(body)
+    if len(existing) >= 2:
+        return body
+
+    seen = {e.lower() for e in existing}
+    candidates: list[str] = []
+
+    for source_tags in [
+        trending_hashtags or [],
+        _HASHTAG_RE.findall(fallback_caption or ""),
+        PILLAR_DEFAULT_HASHTAGS.get(pillar, ["#AI", "#Technology", "#Innovation", "#ThoughtLeadership"]),
+    ]:
+        for tag in source_tags:
+            clean_tag = tag if tag.startswith("#") else f"#{tag}"
+            if clean_tag.lower() not in seen:
+                candidates.append(clean_tag)
+                seen.add(clean_tag.lower())
+
+    needed = max(0, max_tags - len(existing))
+    tags_to_add = candidates[:needed]
+    return f"{body}\n\n{' '.join(tags_to_add)}" if tags_to_add else body
 
 
 def publish_to_webhook(payload: dict) -> dict:
@@ -16,7 +63,14 @@ def publish_to_webhook(payload: dict) -> dict:
     return {"status": "error", "code": resp.status_code, "detail": resp.text[:300]}
 
 
-def publish_to_linkedin(commentary: str, pdf_path: str, title: str) -> dict:
+def publish_to_linkedin(
+    commentary: str,
+    pdf_path: str,
+    title: str,
+    trending_hashtags: list[str] | None = None,
+    fallback_caption: str = "",
+    pillar: str = "",
+) -> dict:
     token = os.getenv("LINKEDIN_ACCESS_TOKEN", "").strip()
     person_urn = os.getenv("LINKEDIN_PERSON_URN", "").strip()
     api_version = os.getenv("LINKEDIN_API_VERSION", "").strip() or "202611"
@@ -25,6 +79,14 @@ def publish_to_linkedin(commentary: str, pdf_path: str, title: str) -> dict:
 
     if not person_urn.startswith("urn:li:"):
         person_urn = f"urn:li:person:{person_urn}"
+
+    enriched_text = _ensure_linkedin_hashtags(
+        commentary=commentary,
+        trending_hashtags=trending_hashtags,
+        fallback_caption=fallback_caption,
+        pillar=pillar,
+    )
+    safe_commentary = _escape_linkedin_little_text(enriched_text)
 
     headers = {
         "Authorization": f"Bearer {token}",
@@ -61,7 +123,7 @@ def publish_to_linkedin(commentary: str, pdf_path: str, title: str) -> dict:
     # Step 3: Publish carousel post referencing the document URN
     post_body = {
         "author": person_urn,
-        "commentary": commentary,
+        "commentary": safe_commentary,
         "visibility": "PUBLIC",
         "distribution": {
             "feedDistribution": "MAIN_FEED",
@@ -222,6 +284,9 @@ def dispatch_asset_everywhere(asset_payload: dict) -> dict:
             commentary=asset_payload["linkedin_post"],
             pdf_path=asset_payload["pdf_path"],
             title=asset_payload.get("hook_title", "Thought Leadership Carousel"),
+            trending_hashtags=asset_payload.get("trending_hashtags", []),
+            fallback_caption=asset_payload.get("instagram_caption", ""),
+            pillar=asset_payload.get("pillar", ""),
         )
     else:
         results["linkedin"] = {"status": "skipped", "reason": "Local PDF file not present on runner"}
