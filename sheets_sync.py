@@ -18,6 +18,13 @@ DEFAULT_STAGING_HEADERS = [
     "Slide_Direct_URLs",
 ]
 
+PILLAR_ROTATION_ORDER = [
+    "AI + Geosciences",
+    "Applied AI Engineering",
+    "Personal Development",
+    "Whole-Self Identity",
+]
+
 
 def _normalize_key(header: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(header).strip().lower()).strip("_")
@@ -65,6 +72,87 @@ def _next_asset_id(existing_ids: list[str]) -> str:
     return f"ASSET-{max_num + 1:03d}"
 
 
+def promote_next_scripted_seed() -> dict | None:
+    """
+    Promote 1 'Scripted' row in Topic_Queue to 'Queued' using round-robin
+    pillar rotation, unless a row is already 'Queued'.
+    """
+    sh = _open_spreadsheet()
+    ws = sh.worksheet("Topic_Queue")
+    all_values = ws.get_all_values()
+    if len(all_values) < 2:
+        return None
+
+    norm_headers = [_normalize_key(h) for h in all_values[0]]
+    seed_col = next((i for i, h in enumerate(norm_headers) if h in {"seed_id", "id"}), None)
+    pillar_col = next((i for i, h in enumerate(norm_headers) if h in {"pillar", "category"}), None)
+    topic_col = next((i for i, h in enumerate(norm_headers) if h in {"topic", "title", "core_topic", "subject"}), None)
+    status_col = next((i for i, h in enumerate(norm_headers) if h in {"status", "queue_status"}), None)
+
+    if status_col is None:
+        raise RuntimeError("Missing 'Status' column in Topic_Queue.")
+
+    scripted_candidates = []
+    last_pillar = ""
+
+    for row_idx, row in enumerate(all_values[1:], start=2):
+        padded = row + [""] * (len(norm_headers) - len(row))
+        status = padded[status_col].strip()
+        status_lower = status.lower()
+        pillar = padded[pillar_col].strip() if pillar_col is not None else ""
+        topic = padded[topic_col].strip() if topic_col is not None else ""
+        seed_id = (
+            padded[seed_col].strip()
+            if (seed_col is not None and padded[seed_col].strip())
+            else f"SEED-{row_idx - 1:03d}"
+        )
+
+        # Respect any row already marked Queued (including manual picks)
+        if status_lower == "queued":
+            print(f"[Sheets] {seed_id} is already Queued; skipping auto-promotion.")
+            return None
+
+        if status_lower in {"published", "generated"} and pillar:
+            last_pillar = pillar
+
+        # Treat 'Scripted' (or blank status with a filled topic from a Form) as backlog
+        if status_lower == "scripted" or (status_lower == "" and topic):
+            scripted_candidates.append({
+                "row_idx": row_idx,
+                "seed_id": seed_id,
+                "pillar": pillar or "Applied AI Engineering",
+                "topic": topic,
+            })
+
+    if not scripted_candidates:
+        print("[Sheets] No 'Scripted' rows available to promote in Topic_Queue.")
+        return None
+
+    # Group candidates by pillar and pick the next pillar after last_pillar
+    buckets: dict[str, list[dict]] = {}
+    for item in scripted_candidates:
+        buckets.setdefault(item["pillar"], []).append(item)
+
+    ordered_pillars = [p for p in PILLAR_ROTATION_ORDER if p in buckets]
+    for p in buckets:
+        if p not in ordered_pillars:
+            ordered_pillars.append(p)
+
+    if last_pillar in ordered_pillars:
+        start_idx = (ordered_pillars.index(last_pillar) + 1) % len(ordered_pillars)
+        ordered_pillars = ordered_pillars[start_idx:] + ordered_pillars[:start_idx]
+
+    chosen = buckets[ordered_pillars[0]][0]
+
+    # Backfill Seed_ID if a Google Form submission left it blank
+    if seed_col is not None and not all_values[chosen["row_idx"] - 1][seed_col].strip():
+        ws.update_cell(chosen["row_idx"], seed_col + 1, chosen["seed_id"])
+
+    ws.update_cell(chosen["row_idx"], status_col + 1, "Queued")
+    print(f"[Sheets] Promoted {chosen['seed_id']} ({chosen['pillar']}) from Scripted to Queued.")
+    return chosen
+
+
 def fetch_queued_seeds(use_local: bool = False) -> list[dict]:
     if use_local:
         local_path = Path("sample_seeds.json")
@@ -104,10 +192,12 @@ def fetch_queued_seeds(use_local: bool = False) -> list[dict]:
     return queued
 
 
-def _mark_topic_seed_processed(sh, seed_id: str, new_status: str = "Generated") -> None:
+def update_topic_queue_status(seed_id: str, new_status: str = "Published") -> None:
+    """Update a row's status in Topic_Queue (e.g., Queued -> Generated or Published)."""
     if not seed_id:
         return
     try:
+        sh = _open_spreadsheet()
         ws = sh.worksheet("Topic_Queue")
         all_values = ws.get_all_values()
         if len(all_values) < 2:
@@ -121,8 +211,9 @@ def _mark_topic_seed_processed(sh, seed_id: str, new_status: str = "Generated") 
         for row_idx, row in enumerate(all_values[1:], start=2):
             cell_seed = row[seed_col].strip() if seed_col < len(row) else ""
             cell_status = row[status_col].strip().lower() if status_col < len(row) else ""
-            if cell_seed == seed_id and cell_status == "queued":
+            if cell_seed == seed_id and cell_status in {"queued", "generated"}:
                 ws.update_cell(row_idx, status_col + 1, new_status)
+                print(f"[Sheets] Updated {seed_id} in Topic_Queue to {new_status}.")
                 break
     except Exception as exc:
         print(f"[Sheets] Warning: could not update Topic_Queue status for {seed_id}: {exc}")
@@ -193,7 +284,8 @@ def push_generated_asset(
     ws.append_row(new_row, value_input_option="USER_ENTERED")
     new_row_idx = len(all_values) + 1
 
-    _mark_topic_seed_processed(sh, str(seed.get("seed_id", "")), new_status="Generated")
+    queue_status = "Published" if approval_status == "Published" else "Generated"
+    update_topic_queue_status(str(seed.get("seed_id", "")), new_status=queue_status)
     print(f"[Sheets] Synced {asset_id} to Staging_Review_Hub (row {new_row_idx}, status={approval_status}).")
     return asset_id
 
