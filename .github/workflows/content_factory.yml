@@ -2,13 +2,12 @@ name: Thought Leadership Content Factory (Cloud)
 
 on:
   schedule:
-    - cron: "0 18 * * 0"
-    - cron: "0 */4 * * *"
+    - cron: "0 8 * * *"
   workflow_dispatch:
     inputs:
       mode:
-        description: "Run mode: generate_and_publish_approved | generate_only | publish_approved_only"
-        required: true
+        description: "Pipeline execution mode"
+        required: false
         default: "generate_and_publish_approved"
         type: choice
         options:
