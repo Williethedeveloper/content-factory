@@ -104,6 +104,73 @@ def process_approved_sheet_rows():
         mark_staging_row_published(item["row_idx"])
         print(f"[Publish Gate] Marked {item['asset_id']} as Published.")
 
+PILLAR_ROTATION_ORDER = [
+    "AI + Geosciences",
+    "Applied AI Engineering",
+    "Personal Development",
+    "Whole-Self Identity",
+]
+
+
+def _get_field(row, *keys, default=""):
+    """Safely read a column regardless of dict key casing or object attributes."""
+    if isinstance(row, dict):
+        lowered = {str(k).strip().lower(): v for k, v in row.items()}
+        for key in keys:
+            val = lowered.get(key.lower())
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        return default
+    for key in keys:
+        val = getattr(row, key, None)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return default
+
+
+def select_rotated_seeds(queued_seeds: list, all_rows: list | None = None, limit: int = 1) -> list:
+    """
+    Select up to `limit` queued seeds while rotating round-robin across pillars
+    based on the most recently processed topic in `all_rows`.
+    """
+    if not queued_seeds or limit <= 0:
+        return []
+
+    # 1. Determine the last pillar that was already processed (Generated / Published / Done)
+    last_pillar = ""
+    if all_rows:
+        for row in reversed(all_rows):
+            status = _get_field(row, "status", "Status").lower()
+            if status and status not in {"queued", "pending", "draft", ""}:
+                last_pillar = _get_field(row, "pillar", "Pillar", "category", "Category")
+                if last_pillar:
+                    break
+
+    # 2. Group queued seeds by pillar in insertion order
+    buckets: dict[str, list] = {}
+    for seed in queued_seeds:
+        pillar = _get_field(seed, "pillar", "Pillar", "category", "Category") or "General"
+        buckets.setdefault(pillar, []).append(seed)
+
+    # 3. Build a clean round-robin pillar order starting after `last_pillar`
+    ordered_pillars = [p for p in PILLAR_ROTATION_ORDER if p in buckets]
+    for p in buckets:
+        if p not in ordered_pillars:
+            ordered_pillars.append(p)
+
+    if last_pillar in ordered_pillars:
+        start_idx = (ordered_pillars.index(last_pillar) + 1) % len(ordered_pillars)
+        ordered_pillars = ordered_pillars[start_idx:] + ordered_pillars[:start_idx]
+
+    # 4. Deal 1 topic per pillar in rotation until `limit` is reached
+    selected = []
+    while len(selected) < limit and any(buckets.values()):
+        for pillar in ordered_pillars:
+            if buckets[pillar] and len(selected) < limit:
+                selected.append(buckets[pillar].pop(0))
+
+    return selected
+
 
 def main():
     load_dotenv()
