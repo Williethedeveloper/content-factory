@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import re
 import tempfile
@@ -54,10 +55,62 @@ def get_candidate_models(client: genai.Client) -> list[str]:
     return ranked
 
 
-def generate_content_pack(
+def fetch_trending_hashtags(
     client: genai.Client, candidate_models: list[str], seed: dict
+) -> dict[str, list[str]]:
+    """Use Gemini with Google Search grounding to find currently trending field hashtags."""
+    pillar = seed.get("pillar", "")
+    topic = seed.get("topic", "")
+    angle = seed.get("angle", "")
+
+    research_prompt = (
+        f"Search for the top currently trending, high-engagement professional hashtags "
+        f"for a post in '{pillar}' about '{topic}' (angle: '{angle}').\n"
+        "Return ONLY raw JSON with two keys:\n"
+        '1. "linkedin": 4 to 5 CamelCase hashtags following the LinkedIn Hashtag Ladder '
+        "(1 broad industry anchor, 2 to 3 active practitioner tags, 1 niche topic tag).\n"
+        '2. "instagram": 6 to 8 high-discovery CamelCase hashtags for the same topic.\n'
+        "Rules: Every tag must start with #, use CamelCase for readability, avoid spammy mega-tags "
+        "like #FYP or #Viral, and reflect active conversations in this field."
+    )
+
+    for model_name in candidate_models[:2]:
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=research_prompt,
+                config=types.GenerateContentConfig(
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                    temperature=0.3,
+                ),
+            )
+            raw_text = (resp.text or "").strip()
+            json_match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+            if not json_match:
+                continue
+            data = json.loads(json_match.group(0))
+            li_tags = re.findall(r"#[A-Za-z][A-Za-z0-9_]*", " ".join(data.get("linkedin", [])))[:5]
+            ig_tags = re.findall(r"#[A-Za-z][A-Za-z0-9_]*", " ".join(data.get("instagram", [])))[:8]
+            if li_tags:
+                print(f"[Trends] Live LinkedIn tags for {seed.get('seed_id')}: {' '.join(li_tags)}")
+                return {"linkedin": li_tags, "instagram": ig_tags}
+        except Exception as exc:
+            print(f"[Trends] Grounded tag lookup skipped on {model_name}: {exc}")
+
+    return {"linkedin": [], "instagram": []}
+
+
+def generate_content_pack(
+    client: genai.Client,
+    candidate_models: list[str],
+    seed: dict,
+    trending_hashtags: dict[str, list[str]] | None = None,
 ) -> tuple[ContentAssetPack, str]:
-    prompt = build_generation_prompt(seed)
+    try:
+        prompt = build_generation_prompt(seed, trending_hashtags)
+    except TypeError:
+        prompt = build_generation_prompt(seed)
+
     last_err = None
 
     for model_name in candidate_models:
@@ -240,6 +293,7 @@ def process_approved_sheet_rows():
             "pdf_path": local_pdf,
             "pdf_url": item["pdf_ref"] if item["pdf_ref"].startswith("http") else "",
             "slide_direct_urls": item.get("slide_direct_urls", []),
+            "trending_hashtags": [],
         }
         dispatch_results = dispatch_asset_everywhere(payload)
         any_published = any(
@@ -302,7 +356,8 @@ def main():
         )
         for idx, seed in enumerate(seeds):
             print(f"\n--- Processing {seed.get('seed_id')}: {seed.get('pillar')} ---")
-            pack, used_model = generate_content_pack(client, candidate_models, seed)
+            trending_tags = fetch_trending_hashtags(client, candidate_models, seed)
+            pack, used_model = generate_content_pack(client, candidate_models, seed, trending_tags)
             print(f"[Generated] Built pack using {used_model}")
             paths = render_pack_to_disk(
                 pack=pack,
@@ -329,6 +384,7 @@ def main():
                     "pdf_path": paths["pdf_path"],
                     "pdf_url": drive_info.get("pdf_view_url", ""),
                     "slide_direct_urls": drive_info.get("slide_direct_urls", []),
+                    "trending_hashtags": trending_tags.get("linkedin", []),
                 }
                 dispatch_results = dispatch_asset_everywhere(payload)
                 any_published = any(
