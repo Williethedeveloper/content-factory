@@ -22,6 +22,13 @@ from social_publisher import dispatch_asset_everywhere
 
 EXCLUDED_KEYWORDS = ("omni", "image", "audio", "tts", "exp")
 
+PILLAR_ROTATION_ORDER = [
+    "AI + Geosciences",
+    "Applied AI Engineering",
+    "Personal Development",
+    "Whole-Self Identity",
+]
+
 
 def get_candidate_models(client: genai.Client) -> list[str]:
     configured = os.getenv("GEMINI_MODEL", "").strip()
@@ -79,6 +86,76 @@ def generate_content_pack(
     raise RuntimeError(f"All candidate Gemini models were temporarily unavailable. Last error: {last_err}")
 
 
+def _get_field(row, *keys, default=""):
+    """Safely read a column regardless of dict key casing or object attributes."""
+    if isinstance(row, dict):
+        lowered = {str(k).strip().lower(): v for k, v in row.items()}
+        for key in keys:
+            val = lowered.get(key.lower())
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        return default
+    for key in keys:
+        val = getattr(row, key, None)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return default
+
+
+def _get_last_processed_pillar(use_local: bool = False) -> str:
+    """Read the most recent pillar from Staging_Review_Hub so daily rotation never repeats back-to-back."""
+    if use_local:
+        return ""
+    sheet_id = os.getenv("GOOGLE_SHEET_ID", "").strip()
+    sa_path = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    if not sheet_id or not sa_path or not os.path.exists(sa_path):
+        return ""
+    try:
+        import gspread
+
+        gc = gspread.service_account(filename=sa_path)
+        ws = gc.open_by_key(sheet_id).worksheet("Staging_Review_Hub")
+        records = ws.get_all_records()
+        for row in reversed(records):
+            pillar = _get_field(row, "pillar", "Pillar")
+            if pillar:
+                return pillar
+    except Exception:
+        return ""
+    return ""
+
+
+def select_rotated_seeds(queued_seeds: list, last_pillar: str = "", limit: int = 1) -> list:
+    """
+    Select up to `limit` queued seeds while rotating round-robin across pillars
+    starting after `last_pillar`.
+    """
+    if not queued_seeds or limit <= 0:
+        return []
+
+    buckets: dict[str, list] = {}
+    for seed in queued_seeds:
+        pillar = _get_field(seed, "pillar", "Pillar", "category", "Category") or "General"
+        buckets.setdefault(pillar, []).append(seed)
+
+    ordered_pillars = [p for p in PILLAR_ROTATION_ORDER if p in buckets]
+    for p in buckets:
+        if p not in ordered_pillars:
+            ordered_pillars.append(p)
+
+    if last_pillar in ordered_pillars:
+        start_idx = (ordered_pillars.index(last_pillar) + 1) % len(ordered_pillars)
+        ordered_pillars = ordered_pillars[start_idx:] + ordered_pillars[:start_idx]
+
+    selected = []
+    while len(selected) < limit and any(buckets.values()):
+        for pillar in ordered_pillars:
+            if buckets[pillar] and len(selected) < limit:
+                selected.append(buckets[pillar].pop(0))
+
+    return selected
+
+
 def process_approved_sheet_rows():
     approved_rows = fetch_approved_staging_rows()
     if not approved_rows:
@@ -100,76 +177,16 @@ def process_approved_sheet_rows():
             "pdf_url": item["pdf_ref"] if item["pdf_ref"].startswith("http") else "",
             "slide_direct_urls": [],
         }
-        dispatch_asset_everywhere(payload)
-        mark_staging_row_published(item["row_idx"])
-        print(f"[Publish Gate] Marked {item['asset_id']} as Published.")
-
-PILLAR_ROTATION_ORDER = [
-    "AI + Geosciences",
-    "Applied AI Engineering",
-    "Personal Development",
-    "Whole-Self Identity",
-]
-
-
-def _get_field(row, *keys, default=""):
-    """Safely read a column regardless of dict key casing or object attributes."""
-    if isinstance(row, dict):
-        lowered = {str(k).strip().lower(): v for k, v in row.items()}
-        for key in keys:
-            val = lowered.get(key.lower())
-            if val is not None and str(val).strip():
-                return str(val).strip()
-        return default
-    for key in keys:
-        val = getattr(row, key, None)
-        if val is not None and str(val).strip():
-            return str(val).strip()
-    return default
-
-
-def select_rotated_seeds(queued_seeds: list, all_rows: list | None = None, limit: int = 1) -> list:
-    """
-    Select up to `limit` queued seeds while rotating round-robin across pillars
-    based on the most recently processed topic in `all_rows`.
-    """
-    if not queued_seeds or limit <= 0:
-        return []
-
-    # 1. Determine the last pillar that was already processed (Generated / Published / Done)
-    last_pillar = ""
-    if all_rows:
-        for row in reversed(all_rows):
-            status = _get_field(row, "status", "Status").lower()
-            if status and status not in {"queued", "pending", "draft", ""}:
-                last_pillar = _get_field(row, "pillar", "Pillar", "category", "Category")
-                if last_pillar:
-                    break
-
-    # 2. Group queued seeds by pillar in insertion order
-    buckets: dict[str, list] = {}
-    for seed in queued_seeds:
-        pillar = _get_field(seed, "pillar", "Pillar", "category", "Category") or "General"
-        buckets.setdefault(pillar, []).append(seed)
-
-    # 3. Build a clean round-robin pillar order starting after `last_pillar`
-    ordered_pillars = [p for p in PILLAR_ROTATION_ORDER if p in buckets]
-    for p in buckets:
-        if p not in ordered_pillars:
-            ordered_pillars.append(p)
-
-    if last_pillar in ordered_pillars:
-        start_idx = (ordered_pillars.index(last_pillar) + 1) % len(ordered_pillars)
-        ordered_pillars = ordered_pillars[start_idx:] + ordered_pillars[:start_idx]
-
-    # 4. Deal 1 topic per pillar in rotation until `limit` is reached
-    selected = []
-    while len(selected) < limit and any(buckets.values()):
-        for pillar in ordered_pillars:
-            if buckets[pillar] and len(selected) < limit:
-                selected.append(buckets[pillar].pop(0))
-
-    return selected
+        dispatch_results = dispatch_asset_everywhere(payload)
+        any_published = any(
+            isinstance(res, dict) and res.get("status") in {"published", "sent"}
+            for res in dispatch_results.values()
+        )
+        if any_published:
+            mark_staging_row_published(item["row_idx"])
+            print(f"[Publish Gate] Marked {item['asset_id']} as Published.")
+        else:
+            print(f"[Publish Gate] Dispatch failed for {item['asset_id']}; row left un-marked.")
 
 
 def main():
@@ -197,9 +214,19 @@ def main():
     author_handle = os.getenv("AUTHOR_HANDLE", "@williamsadaji")
     publish_mode = os.getenv("PUBLISH_MODE", "approval_gated").strip().lower()
 
-    seeds = fetch_queued_seeds(use_local=args.local)
-    if seeds:
-        print(f"Found {len(seeds)} queued seed(s). Starting generation...")
+    raw_seeds = fetch_queued_seeds(use_local=args.local)
+    if raw_seeds:
+        is_scheduled = os.getenv("GITHUB_EVENT_NAME", "").strip() == "schedule"
+        raw_limit = os.getenv("MAX_TOPICS_PER_RUN", "").strip()
+        topic_limit = int(raw_limit) if raw_limit.isdigit() else (1 if is_scheduled else len(raw_seeds))
+
+        last_pillar = _get_last_processed_pillar(use_local=args.local)
+        seeds = select_rotated_seeds(raw_seeds, last_pillar=last_pillar, limit=topic_limit)
+
+        print(
+            f"Found {len(raw_seeds)} queued seed(s); selected {len(seeds)} for this run"
+            f"{f' (after pillar: {last_pillar})' if last_pillar else ''}. Starting generation..."
+        )
         for idx, seed in enumerate(seeds):
             print(f"\n--- Processing {seed.get('seed_id')}: {seed.get('pillar')} ---")
             pack, used_model = generate_content_pack(client, candidate_models, seed)
@@ -230,8 +257,13 @@ def main():
                     "pdf_url": drive_info.get("pdf_view_url", ""),
                     "slide_direct_urls": drive_info.get("slide_direct_urls", []),
                 }
-                dispatch_asset_everywhere(payload)
-                push_generated_asset(seed, pack, paths, drive_info, approval_status="Published", use_local=args.local)
+                dispatch_results = dispatch_asset_everywhere(payload)
+                any_published = any(
+                    isinstance(res, dict) and res.get("status") in {"published", "sent"}
+                    for res in dispatch_results.values()
+                )
+                final_status = "Published" if any_published else "Publish Failed"
+                push_generated_asset(seed, pack, paths, drive_info, approval_status=final_status, use_local=args.local)
             else:
                 push_generated_asset(seed, pack, paths, drive_info, approval_status="Needs Review", use_local=args.local)
 
