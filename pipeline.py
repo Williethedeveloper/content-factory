@@ -1,5 +1,7 @@
 import argparse
 import os
+import re
+import tempfile
 import time
 from dotenv import load_dotenv
 from google import genai
@@ -11,7 +13,9 @@ from schemas import ContentAssetPack
 from render_assets import render_pack_to_disk
 from cloud_storage import upload_pack_to_drive
 from sheets_sync import (
+    promote_next_scripted_seed,
     fetch_queued_seeds,
+    update_topic_queue_status,
     push_generated_asset,
     fetch_approved_staging_rows,
     mark_staging_row_published,
@@ -156,6 +160,65 @@ def select_rotated_seeds(queued_seeds: list, last_pillar: str = "", limit: int =
     return selected
 
 
+def _resolve_pdf_for_publish(pdf_ref: str) -> str:
+    """Return a local PDF path, downloading from Google Drive if `pdf_ref` is a Drive URL."""
+    ref = (pdf_ref or "").strip()
+    if not ref:
+        return ""
+    if os.path.exists(ref):
+        return ref
+    if not ref.startswith("http"):
+        return ""
+
+    match = re.search(r"/d/([a-zA-Z0-9_-]+)", ref) or re.search(r"[?&]id=([a-zA-Z0-9_-]+)", ref)
+    if not match:
+        return ""
+    file_id = match.group(1)
+
+    try:
+        from googleapiclient.discovery import build
+        from googleapiclient.http import MediaIoBaseDownload
+
+        creds = None
+        client_id = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+        client_secret = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+        refresh_token = os.getenv("GOOGLE_OAUTH_REFRESH_TOKEN", "").strip()
+        sa_path = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+
+        if client_id and client_secret and refresh_token:
+            from google.oauth2.credentials import Credentials
+
+            creds = Credentials(
+                token=None,
+                refresh_token=refresh_token,
+                token_uri="https://oauth2.googleapis.com/token",
+                client_id=client_id,
+                client_secret=client_secret,
+            )
+        elif sa_path and os.path.exists(sa_path):
+            from google.oauth2 import service_account
+
+            creds = service_account.Credentials.from_service_account_file(
+                sa_path, scopes=["https://www.googleapis.com/auth/drive.readonly"]
+            )
+
+        if not creds:
+            return ""
+
+        service = build("drive", "v3", credentials=creds)
+        request = service.files().get_media(fileId=file_id)
+        out_path = os.path.join(tempfile.gettempdir(), f"{file_id}.pdf")
+        with open(out_path, "wb") as fh:
+            downloader = MediaIoBaseDownload(fh, request)
+            done = False
+            while not done:
+                _, done = downloader.next_chunk()
+        return out_path if os.path.exists(out_path) else ""
+    except Exception as exc:
+        print(f"[Publish Gate] Warning: failed to download Drive PDF ({file_id}): {exc}")
+        return ""
+
+
 def process_approved_sheet_rows():
     approved_rows = fetch_approved_staging_rows()
     if not approved_rows:
@@ -164,6 +227,7 @@ def process_approved_sheet_rows():
 
     print(f"[Publish Gate] Found {len(approved_rows)} 'Approved' asset(s) to dispatch...")
     for item in approved_rows:
+        local_pdf = _resolve_pdf_for_publish(item["pdf_ref"])
         payload = {
             "asset_id": item["asset_id"],
             "seed_id": item["seed_id"],
@@ -173,9 +237,9 @@ def process_approved_sheet_rows():
             "linkedin_post": item["linkedin_post"],
             "instagram_caption": item["instagram_caption"],
             "x_thread": item["x_thread"],
-            "pdf_path": item["pdf_ref"] if os.path.exists(item["pdf_ref"]) else "",
+            "pdf_path": local_pdf,
             "pdf_url": item["pdf_ref"] if item["pdf_ref"].startswith("http") else "",
-            "slide_direct_urls": [],
+            "slide_direct_urls": item.get("slide_direct_urls", []),
         }
         dispatch_results = dispatch_asset_everywhere(payload)
         any_published = any(
@@ -184,6 +248,7 @@ def process_approved_sheet_rows():
         )
         if any_published:
             mark_staging_row_published(item["row_idx"])
+            update_topic_queue_status(item["seed_id"], new_status="Published")
             print(f"[Publish Gate] Marked {item['asset_id']} as Published.")
         else:
             print(f"[Publish Gate] Dispatch failed for {item['asset_id']}; row left un-marked.")
@@ -196,7 +261,12 @@ def main():
     parser.add_argument("--fallback-video", action="store_true", help="Auto-build faceless TTS slide Reel via FFmpeg")
     parser.add_argument("--no-publish", action="store_true", help="Generate drafts only without publishing")
     parser.add_argument("--publish-approved-only", action="store_true", help="Only publish rows marked Approved in Sheet")
+    parser.add_argument("--promote-only", action="store_true", help="Promote 1 Scripted row in Topic_Queue to Queued and exit")
     args = parser.parse_args()
+
+    if args.promote_only:
+        promote_next_scripted_seed()
+        return
 
     if args.publish_approved_only:
         process_approved_sheet_rows()
@@ -213,6 +283,9 @@ def main():
     author_name = os.getenv("AUTHOR_NAME", "Williams Adaji-Agbane")
     author_handle = os.getenv("AUTHOR_HANDLE", "@williamsadaji")
     publish_mode = os.getenv("PUBLISH_MODE", "approval_gated").strip().lower()
+
+    if not args.local:
+        promote_next_scripted_seed()
 
     raw_seeds = fetch_queued_seeds(use_local=args.local)
     if raw_seeds:
