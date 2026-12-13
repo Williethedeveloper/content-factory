@@ -19,7 +19,7 @@ def publish_to_webhook(payload: dict) -> dict:
 def publish_to_linkedin(commentary: str, pdf_path: str, title: str) -> dict:
     token = os.getenv("LINKEDIN_ACCESS_TOKEN", "").strip()
     person_urn = os.getenv("LINKEDIN_PERSON_URN", "").strip()
-    api_version = os.getenv("LINKEDIN_API_VERSION", "202611").strip()
+    api_version = os.getenv("LINKEDIN_API_VERSION", "").strip() or "202611"
     if not token or not person_urn:
         return {"status": "skipped", "reason": "LINKEDIN_ACCESS_TOKEN or LINKEDIN_PERSON_URN not set"}
 
@@ -88,10 +88,35 @@ def publish_to_linkedin(commentary: str, pdf_path: str, title: str) -> dict:
     return {"status": "error", "step": "createPost", "detail": post_resp.text[:300]}
 
 
+def _wait_for_ig_container(
+    container_id: str,
+    access_token: str,
+    graph_version: str,
+    timeout: int = 60,
+    interval: int = 4,
+) -> None:
+    status_url = f"https://graph.facebook.com/{graph_version}/{container_id}"
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        resp = requests.get(
+            status_url,
+            params={"fields": "status_code,status", "access_token": access_token},
+            timeout=30,
+        )
+        data = resp.json()
+        code = data.get("status_code")
+        if code == "FINISHED":
+            return
+        if code in {"ERROR", "EXPIRED"}:
+            raise RuntimeError(f"Instagram container {container_id} failed: {data}")
+        time.sleep(interval)
+    raise TimeoutError(f"Instagram container {container_id} not ready after {timeout}s")
+
+
 def publish_to_instagram_carousel(caption: str, slide_urls: list[str]) -> dict:
     token = os.getenv("INSTAGRAM_ACCESS_TOKEN", "").strip()
     ig_user_id = os.getenv("INSTAGRAM_USER_ID", "").strip()
-    graph_ver = os.getenv("INSTAGRAM_GRAPH_VERSION", "v26.0").strip()
+    graph_ver = os.getenv("INSTAGRAM_GRAPH_VERSION", "").strip() or "v26.0"
     if not token or not ig_user_id:
         return {"status": "skipped", "reason": "INSTAGRAM_ACCESS_TOKEN or INSTAGRAM_USER_ID not set"}
     if len(slide_urls) < 2:
@@ -116,18 +141,11 @@ def publish_to_instagram_carousel(caption: str, slide_urls: list[str]) -> dict:
         child_ids.append(r.json()["id"])
 
     # Step 2: Poll child containers until FINISHED
-    for cid in child_ids:
-        for _ in range(12):
-            st = requests.get(
-                f"https://graph.facebook.com/{graph_ver}/{cid}",
-                params={"fields": "status_code", "access_token": token},
-                timeout=15,
-            ).json()
-            if st.get("status_code") == "FINISHED":
-                break
-            if st.get("status_code") == "ERROR":
-                return {"status": "error", "step": "child_processing", "detail": str(st)}
-            time.sleep(2)
+    try:
+        for cid in child_ids:
+            _wait_for_ig_container(cid, token, graph_ver)
+    except (RuntimeError, TimeoutError) as exc:
+        return {"status": "error", "step": "child_processing", "detail": str(exc)[:300]}
 
     # Step 3: Create parent CAROUSEL container
     parent_resp = requests.post(
@@ -144,7 +162,13 @@ def publish_to_instagram_carousel(caption: str, slide_urls: list[str]) -> dict:
         return {"status": "error", "step": "parent_container", "detail": parent_resp.text[:300]}
     parent_id = parent_resp.json()["id"]
 
-    # Step 4: Publish parent container
+    # Step 4: Poll parent CAROUSEL container until FINISHED before publishing
+    try:
+        _wait_for_ig_container(parent_id, token, graph_ver)
+    except (RuntimeError, TimeoutError) as exc:
+        return {"status": "error", "step": "parent_processing", "detail": str(exc)[:300]}
+
+    # Step 5: Publish parent container
     pub_resp = requests.post(
         f"{base}/media_publish",
         data={"creation_id": parent_id, "access_token": token},
