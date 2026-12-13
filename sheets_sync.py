@@ -86,7 +86,10 @@ def promote_next_scripted_seed() -> dict | None:
     norm_headers = [_normalize_key(h) for h in all_values[0]]
     seed_col = next((i for i, h in enumerate(norm_headers) if h in {"seed_id", "id"}), None)
     pillar_col = next((i for i, h in enumerate(norm_headers) if h in {"pillar", "category"}), None)
-    topic_col = next((i for i, h in enumerate(norm_headers) if h in {"topic", "title", "core_topic", "subject"}), None)
+    topic_col = next(
+        (i for i, h in enumerate(norm_headers) if h in {"topic", "title", "core_topic", "subject", "raw_idea"}),
+        None,
+    )
     status_col = next((i for i, h in enumerate(norm_headers) if h in {"status", "queue_status"}), None)
 
     if status_col is None:
@@ -185,8 +188,10 @@ def fetch_queued_seeds(use_local: bool = False) -> list[dict]:
         seed["seed_id"] = _get_first(row_map, "seed_id", "id", default=f"SEED-{row_idx - 1:03d}")
         seed["target_week"] = _get_first(row_map, "target_week", "week")
         seed["pillar"] = _get_first(row_map, "pillar", "category", default="Applied AI Engineering")
-        seed["topic"] = _get_first(row_map, "topic", "title", "core_topic", "subject")
+        seed["topic"] = _get_first(row_map, "topic", "title", "core_topic", "subject", "raw_idea")
+        seed["raw_idea"] = _get_first(row_map, "raw_idea", "topic", "title", "core_topic", "subject")
         seed["angle"] = _get_first(row_map, "angle", "thesis", "core_thesis", "notes")
+        seed["core_thesis"] = _get_first(row_map, "core_thesis", "angle", "thesis", "notes")
         queued.append(seed)
 
     return queued
