@@ -2,6 +2,7 @@ name: Thought Leadership Content Factory (Cloud)
 
 on:
   schedule:
+    - cron: "30 7 * * *"
     - cron: "0 8 * * *"
   workflow_dispatch:
     inputs:
@@ -12,9 +13,9 @@ on:
         type: choice
         options:
           - generate_and_publish_approved
+          - promote_only
           - generate_only
           - publish_approved_only
-
 jobs:
   run-factory:
     runs-on: ubuntu-latest
