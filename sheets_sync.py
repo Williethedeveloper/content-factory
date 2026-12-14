@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -70,6 +71,127 @@ def _next_asset_id(existing_ids: list[str]) -> str:
         if match:
             max_num = max(max_num, int(match.group(1)))
     return f"ASSET-{max_num + 1:03d}"
+
+
+def get_topic_queue_snapshot() -> dict:
+    """
+    Inspect Topic_Queue and return current Scripted backlog counts, existing topics
+    (to prevent duplicates), and the next sequential SEED-XXX number.
+    """
+    sh = _open_spreadsheet()
+    ws = sh.worksheet("Topic_Queue")
+    all_values = ws.get_all_values()
+    if len(all_values) < 2:
+        return {
+            "scripted_count": 0,
+            "scripted_by_pillar": {p: 0 for p in PILLAR_ROTATION_ORDER},
+            "existing_topics": [],
+            "next_seed_num": 1,
+        }
+
+    norm_headers = [_normalize_key(h) for h in all_values[0]]
+    seed_col = next((i for i, h in enumerate(norm_headers) if h in {"seed_id", "id"}), None)
+    pillar_col = next((i for i, h in enumerate(norm_headers) if h in {"pillar", "category"}), None)
+    topic_col = next(
+        (i for i, h in enumerate(norm_headers) if h in {"topic", "title", "core_topic", "subject", "raw_idea"}),
+        None,
+    )
+    status_col = next((i for i, h in enumerate(norm_headers) if h in {"status", "queue_status"}), None)
+
+    scripted_by_pillar = {p: 0 for p in PILLAR_ROTATION_ORDER}
+    scripted_count = 0
+    existing_topics = []
+    max_seed_num = len(all_values) - 1
+
+    for row in all_values[1:]:
+        padded = row + [""] * (len(norm_headers) - len(row))
+        if seed_col is not None:
+            match = re.search(r"SEED-(\d+)", padded[seed_col], re.IGNORECASE)
+            if match:
+                max_seed_num = max(max_seed_num, int(match.group(1)))
+
+        topic = padded[topic_col].strip() if topic_col is not None else ""
+        if topic:
+            existing_topics.append(topic)
+
+        status_lower = padded[status_col].strip().lower() if status_col is not None else ""
+        pillar = (padded[pillar_col].strip() if pillar_col is not None else "") or "Applied AI Engineering"
+
+        if status_lower == "scripted" or (status_lower == "" and topic):
+            scripted_count += 1
+            scripted_by_pillar[pillar] = scripted_by_pillar.get(pillar, 0) + 1
+
+    return {
+        "scripted_count": scripted_count,
+        "scripted_by_pillar": scripted_by_pillar,
+        "existing_topics": existing_topics,
+        "next_seed_num": max_seed_num + 1,
+    }
+
+
+def append_scripted_seeds(new_seeds: list[dict], start_seed_num: int | None = None) -> int:
+    """Append newly brainstormed topics to Topic_Queue with Status='Scripted'."""
+    if not new_seeds:
+        return 0
+
+    sh = _open_spreadsheet()
+    ws = sh.worksheet("Topic_Queue")
+    all_values = ws.get_all_values()
+
+    default_headers = ["Seed_ID", "Target_Week", "Pillar", "Topic", "Angle", "Status"]
+    if not all_values or not any(cell.strip() for cell in all_values[0]):
+        raw_headers = default_headers
+        ws.update([raw_headers], range_name="A1")
+        all_values = [raw_headers]
+    else:
+        raw_headers = list(all_values[0])
+
+    norm_headers = [_normalize_key(h) for h in raw_headers]
+
+    if start_seed_num is None:
+        next_num = get_topic_queue_snapshot()["next_seed_num"]
+    else:
+        next_num = start_seed_num
+
+    iso_week = datetime.now(timezone.utc).strftime("%G-W%V")
+    rows_to_add = []
+
+    for offset, item in enumerate(new_seeds):
+        topic = str(item.get("topic") or item.get("raw_idea") or "").strip()
+        if not topic:
+            continue
+        angle = str(item.get("angle") or item.get("core_thesis") or "").strip()
+        pillar = str(item.get("pillar") or "Applied AI Engineering").strip()
+        target_week = str(item.get("target_week") or iso_week).strip()
+        seed_id = f"SEED-{next_num + offset:03d}"
+
+        field_values = {
+            "seed_id": seed_id,
+            "id": seed_id,
+            "target_week": target_week,
+            "week": target_week,
+            "pillar": pillar,
+            "category": pillar,
+            "topic": topic,
+            "title": topic,
+            "core_topic": topic,
+            "subject": topic,
+            "raw_idea": topic,
+            "angle": angle,
+            "thesis": angle,
+            "core_thesis": angle,
+            "notes": angle,
+            "status": "Scripted",
+            "queue_status": "Scripted",
+        }
+        rows_to_add.append([field_values.get(norm_h, "") for norm_h in norm_headers])
+
+    if not rows_to_add:
+        return 0
+
+    ws.append_rows(rows_to_add, value_input_option="USER_ENTERED")
+    print(f"[Sheets] Added {len(rows_to_add)} fresh 'Scripted' topic(s) to Topic_Queue.")
+    return len(rows_to_add)
 
 
 def promote_next_scripted_seed() -> dict | None:
