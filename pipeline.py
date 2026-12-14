@@ -14,6 +14,8 @@ from schemas import ContentAssetPack
 from render_assets import render_pack_to_disk
 from cloud_storage import upload_pack_to_drive
 from sheets_sync import (
+    get_topic_queue_snapshot,
+    append_scripted_seeds,
     promote_next_scripted_seed,
     fetch_queued_seeds,
     update_topic_queue_status,
@@ -53,6 +55,113 @@ def get_candidate_models(client: genai.Client) -> list[str]:
     if not ranked:
         raise RuntimeError("No eligible text-generation Flash models found on this API key.")
     return ranked
+
+
+def brainstorm_and_refill_backlog(
+    client: genai.Client,
+    candidate_models: list[str],
+    min_backlog: int = 4,
+    target_backlog: int = 8,
+) -> int:
+    """
+    Check Topic_Queue Scripted count; if below `min_backlog`, use Gemini + Google Search
+    to brainstorm fresh, non-duplicate topics up to `target_backlog` across the four pillars.
+    """
+    snapshot = get_topic_queue_snapshot()
+    current_count = snapshot["scripted_count"]
+    if current_count >= min_backlog:
+        print(f"[Backlog] Scripted backlog healthy ({current_count} >= {min_backlog}); skipping brainstorm.")
+        return 0
+
+    needed = max(min_backlog, target_backlog - current_count)
+    scripted_by_pillar = snapshot["scripted_by_pillar"]
+    target_per_pillar = max(1, (target_backlog + len(PILLAR_ROTATION_ORDER) - 1) // len(PILLAR_ROTATION_ORDER))
+
+    # Build a balanced list of pillar slots favoring underrepresented pillars
+    requested_pillars: list[str] = []
+    working_counts = dict(scripted_by_pillar)
+    while len(requested_pillars) < needed:
+        progressed = False
+        for pillar in PILLAR_ROTATION_ORDER:
+            if len(requested_pillars) < needed and working_counts.get(pillar, 0) < target_per_pillar:
+                requested_pillars.append(pillar)
+                working_counts[pillar] = working_counts.get(pillar, 0) + 1
+                progressed = True
+        if not progressed:
+            for pillar in PILLAR_ROTATION_ORDER:
+                if len(requested_pillars) < needed:
+                    requested_pillars.append(pillar)
+
+    recent_existing = snapshot["existing_topics"][-40:]
+    avoid_block = "\n".join(f"- {t}" for t in recent_existing) if recent_existing else "- (none yet)"
+    slot_lines = "\n".join(f"{i + 1}. {p}" for i, p in enumerate(requested_pillars))
+
+    brainstorm_prompt = (
+        f"You are brainstorming {len(requested_pillars)} high-signal thought leadership content seeds "
+        "for a technical builder working across AI + Geosciences, Applied AI Engineering, "
+        "Personal Development, and Whole-Self Identity.\n"
+        "Search the web for current developments, real engineering bottlenecks, and timely debates in these fields.\n\n"
+        f"Generate exactly 1 topic for each numbered pillar slot below:\n{slot_lines}\n\n"
+        "Existing topics in the sheet (DO NOT repeat or closely overlap with any of these):\n"
+        f"{avoid_block}\n\n"
+        "Return ONLY a raw JSON array of objects, each with three string keys:\n"
+        '- "pillar": exact pillar name from the slot list above\n'
+        '- "topic": crisp, concrete observation or technical insight (1 to 2 sentences)\n'
+        '- "angle": sharp contrarian or practical thesis takeaway (1 sentence)\n\n'
+        "Rules: Ground AI in physical reality and domain rigor; ground personal growth in real execution under pressure; "
+        "avoid generic motivational fluff and never use em-dashes."
+    )
+
+    existing_lower = {t.lower().strip() for t in snapshot["existing_topics"]}
+    valid_pillars = {p.lower(): p for p in PILLAR_ROTATION_ORDER}
+
+    for model_name in candidate_models[:2]:
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=brainstorm_prompt,
+                config=types.GenerateContentConfig(
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                    temperature=0.75,
+                ),
+            )
+            raw_text = (resp.text or "").strip()
+            json_match = re.search(r"\[.*\]", raw_text, re.DOTALL)
+            if not json_match:
+                continue
+
+            items = json.loads(json_match.group(0))
+            if not isinstance(items, list):
+                continue
+
+            cleaned_seeds = []
+            for idx, item in enumerate(items):
+                if not isinstance(item, dict):
+                    continue
+                topic = str(item.get("topic", "")).strip()
+                angle = str(item.get("angle", "")).strip()
+                raw_pillar = str(item.get("pillar", "")).strip()
+                pillar = valid_pillars.get(
+                    raw_pillar.lower(),
+                    requested_pillars[idx] if idx < len(requested_pillars) else PILLAR_ROTATION_ORDER[0],
+                )
+                if not topic or topic.lower() in existing_lower:
+                    continue
+                existing_lower.add(topic.lower())
+                cleaned_seeds.append({
+                    "pillar": pillar,
+                    "topic": topic,
+                    "angle": angle,
+                })
+
+            if cleaned_seeds:
+                print(f"[Backlog] Brainstormed {len(cleaned_seeds)} fresh topic(s) using {model_name}.")
+                return append_scripted_seeds(cleaned_seeds, start_seed_num=snapshot["next_seed_num"])
+        except Exception as exc:
+            print(f"[Backlog] Brainstorm attempt skipped on {model_name}: {exc}")
+
+    print("[Backlog] Warning: could not generate new topics on this run.")
+    return 0
 
 
 def fetch_trending_hashtags(
@@ -316,6 +425,7 @@ def main():
     parser.add_argument("--no-publish", action="store_true", help="Generate drafts only without publishing")
     parser.add_argument("--publish-approved-only", action="store_true", help="Only publish rows marked Approved in Sheet")
     parser.add_argument("--promote-only", action="store_true", help="Promote 1 Scripted row in Topic_Queue to Queued and exit")
+    parser.add_argument("--brainstorm-only", action="store_true", help="Refill Scripted backlog if below threshold and exit")
     args = parser.parse_args()
 
     if args.promote_only:
@@ -334,12 +444,22 @@ def main():
     candidate_models = get_candidate_models(client)
     print(f"Candidate Gemini models ({len(candidate_models)} available)")
 
+    min_backlog = int(os.getenv("MIN_SCRIPTED_BACKLOG", "4").strip() or "4")
+    target_backlog = int(os.getenv("TARGET_SCRIPTED_BACKLOG", "8").strip() or "8")
+
+    if not args.local:
+        brainstorm_and_refill_backlog(
+            client, candidate_models, min_backlog=min_backlog, target_backlog=target_backlog
+        )
+        if args.brainstorm_only:
+            return
+        promote_next_scripted_seed()
+    elif args.brainstorm_only:
+        return
+
     author_name = os.getenv("AUTHOR_NAME", "Williams Adaji-Agbane")
     author_handle = os.getenv("AUTHOR_HANDLE", "@williamsadaji")
     publish_mode = os.getenv("PUBLISH_MODE", "approval_gated").strip().lower()
-
-    if not args.local:
-        promote_next_scripted_seed()
 
     raw_seeds = fetch_queued_seeds(use_local=args.local)
     if raw_seeds:
