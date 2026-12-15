@@ -22,6 +22,7 @@ from sheets_sync import (
     push_generated_asset,
     fetch_approved_staging_rows,
     mark_staging_row_published,
+    STAGING_TAB,
 )
 from telegram_notifier import send_recording_prompt
 from fallback_video import build_faceless_slide_reel
@@ -274,7 +275,7 @@ def _get_last_processed_pillar(use_local: bool = False) -> str:
         import gspread
 
         gc = gspread.service_account(filename=sa_path)
-        ws = gc.open_by_key(sheet_id).worksheet("Staging_Review_Hub")
+        ws = gc.open_by_key(sheet_id).worksheet(STAGING_TAB)
         records = ws.get_all_records()
         for row in reversed(records):
             pillar = _get_field(row, "pillar", "Pillar")

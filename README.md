@@ -53,7 +53,7 @@ streamlit run app.py
 
 1. **Google Sheet (`Thought_Leadership_Content_Factory`):**
    - Create a Google Cloud Service Account with Google Sheets & Drive APIs enabled, download its JSON key as `service_account.json` in this folder, and share your `Thought_Leadership_Content_Factory` sheet with the service account email.
-   - Paste the Sheet ID (from the spreadsheet URL) into `GOOGLE_SHEET_ID` in `.env`.
+   - Paste the Sheet ID (from the spreadsheet URL) into `GOOGLE_SHEET_ID` in `.env`. The pipeline creates its own `Topic_Queue` and `Staging_Review_Hub` tabs (with headers) on first run and never touches any other tab, so you can point it at a spreadsheet that already has other content.
    - Run `python pipeline.py` without `--local` to pull `Queued` rows from `Topic_Queue` and push generated drafts into `Staging_Review_Hub`.
 2. **Telegram Recording Prompts:**
    - Message `@BotFather` on Telegram to create a bot, paste `TELEGRAM_BOT_TOKEN` and your `TELEGRAM_CHAT_ID` into `.env`, and the pipeline will send your teleprompter script directly to your phone whenever new assets are ready.
