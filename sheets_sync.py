@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 import gspread
 
+from config import DEFAULT_PILLAR, PILLAR_ROTATION_ORDER
+
 DEFAULT_STAGING_HEADERS = [
     "Asset_ID",
     "Seed_ID",
@@ -17,13 +19,6 @@ DEFAULT_STAGING_HEADERS = [
     "PDF_Ref",
     "Approval_Status",
     "Slide_Direct_URLs",
-]
-
-PILLAR_ROTATION_ORDER = [
-    "AI + Geosciences",
-    "Applied AI Engineering",
-    "Personal Development",
-    "Whole-Self Identity",
 ]
 
 
@@ -115,7 +110,7 @@ def get_topic_queue_snapshot() -> dict:
             existing_topics.append(topic)
 
         status_lower = padded[status_col].strip().lower() if status_col is not None else ""
-        pillar = (padded[pillar_col].strip() if pillar_col is not None else "") or "Applied AI Engineering"
+        pillar = (padded[pillar_col].strip() if pillar_col is not None else "") or DEFAULT_PILLAR
 
         if status_lower == "scripted" or (status_lower == "" and topic):
             scripted_count += 1
@@ -161,7 +156,7 @@ def append_scripted_seeds(new_seeds: list[dict], start_seed_num: int | None = No
         if not topic:
             continue
         angle = str(item.get("angle") or item.get("core_thesis") or "").strip()
-        pillar = str(item.get("pillar") or "Applied AI Engineering").strip()
+        pillar = str(item.get("pillar") or DEFAULT_PILLAR).strip()
         target_week = str(item.get("target_week") or iso_week).strip()
         seed_id = f"SEED-{next_num + offset:03d}"
 
@@ -245,7 +240,7 @@ def promote_next_scripted_seed() -> dict | None:
             scripted_candidates.append({
                 "row_idx": row_idx,
                 "seed_id": seed_id,
-                "pillar": pillar or "Applied AI Engineering",
+                "pillar": pillar or DEFAULT_PILLAR,
                 "topic": topic,
             })
 
@@ -309,7 +304,7 @@ def fetch_queued_seeds(use_local: bool = False) -> list[dict]:
         seed["row_idx"] = row_idx
         seed["seed_id"] = _get_first(row_map, "seed_id", "id", default=f"SEED-{row_idx - 1:03d}")
         seed["target_week"] = _get_first(row_map, "target_week", "week")
-        seed["pillar"] = _get_first(row_map, "pillar", "category", default="Applied AI Engineering")
+        seed["pillar"] = _get_first(row_map, "pillar", "category", default=DEFAULT_PILLAR)
         seed["topic"] = _get_first(row_map, "topic", "title", "core_topic", "subject", "raw_idea")
         seed["raw_idea"] = _get_first(row_map, "raw_idea", "topic", "title", "core_topic", "subject")
         seed["angle"] = _get_first(row_map, "angle", "thesis", "core_thesis", "notes")

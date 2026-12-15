@@ -1,4 +1,4 @@
-# Thought Leadership Content Factory (AI · Geosciences · Personal Development)
+# Content Factory (Web Dev · AI · VR · Building with Tech)
 
 An automated, human-in-the-loop content production engine that turns raw topic seeds into:
 - **LinkedIn Flagship Post + 8-Slide `1080x1350` PDF Carousel**
@@ -39,6 +39,13 @@ This reads `sample_seeds.json`, generates structured copy via Gemini, renders th
 ```bash
 streamlit run app.py
 ```
+
+---
+
+## Make It Yours
+
+- **Name, handle, tagline, and topics** live in `config.py`. The `AUTHOR_NAME` and `AUTHOR_HANDLE` environment variables override the name and handle if you set them.
+- **Profile photo:** add your own picture as `templates/profile.jpg`. It shows on the last slide and in the footer of every slide. Without it the slides still render, just without a photo.
 
 ---
 
