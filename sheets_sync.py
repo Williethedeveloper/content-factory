@@ -93,7 +93,7 @@ def get_topic_queue_snapshot() -> dict:
     seed_col = next((i for i, h in enumerate(norm_headers) if h in {"seed_id", "id"}), None)
     pillar_col = next((i for i, h in enumerate(norm_headers) if h in {"pillar", "category"}), None)
     topic_col = next(
-        (i for i, h in enumerate(norm_headers) if h in {"topic", "title", "core_topic", "subject", "raw_idea"}),
+        (i for i, h in enumerate(norm_headers) if h in {"topic", "title", "core_topic", "subject", "raw_idea", "raw_idea_or_link"}),
         None,
     )
     status_col = next((i for i, h in enumerate(norm_headers) if h in {"status", "queue_status"}), None)
@@ -117,7 +117,7 @@ def get_topic_queue_snapshot() -> dict:
         status_lower = padded[status_col].strip().lower() if status_col is not None else ""
         pillar = (padded[pillar_col].strip() if pillar_col is not None else "") or "Applied AI Engineering"
 
-        if status_lower == "scripted" or (status_lower == "" and topic):
+        if topic and status_lower in {"scripted", ""}:
             scripted_count += 1
             scripted_by_pillar[pillar] = scripted_by_pillar.get(pillar, 0) + 1
 
@@ -177,9 +177,12 @@ def append_scripted_seeds(new_seeds: list[dict], start_seed_num: int | None = No
             "core_topic": topic,
             "subject": topic,
             "raw_idea": topic,
+            "raw_idea_or_link": topic,
+            "date_added": datetime.now(timezone.utc).date().isoformat(),
             "angle": angle,
             "thesis": angle,
             "core_thesis": angle,
+            "core_thesis_angle": angle,
             "notes": angle,
             "status": "Scripted",
             "queue_status": "Scripted",
@@ -209,7 +212,7 @@ def promote_next_scripted_seed() -> dict | None:
     seed_col = next((i for i, h in enumerate(norm_headers) if h in {"seed_id", "id"}), None)
     pillar_col = next((i for i, h in enumerate(norm_headers) if h in {"pillar", "category"}), None)
     topic_col = next(
-        (i for i, h in enumerate(norm_headers) if h in {"topic", "title", "core_topic", "subject", "raw_idea"}),
+        (i for i, h in enumerate(norm_headers) if h in {"topic", "title", "core_topic", "subject", "raw_idea", "raw_idea_or_link"}),
         None,
     )
     status_col = next((i for i, h in enumerate(norm_headers) if h in {"status", "queue_status"}), None)
@@ -234,6 +237,8 @@ def promote_next_scripted_seed() -> dict | None:
 
         # Respect any row already marked Queued (including manual picks)
         if status_lower == "queued":
+            if not topic:
+                raise RuntimeError(f"Queued seed {seed_id} has no topic. Fill Raw_Idea_or_Link before publishing.")
             print(f"[Sheets] {seed_id} is already Queued; skipping auto-promotion.")
             return None
 
@@ -241,7 +246,7 @@ def promote_next_scripted_seed() -> dict | None:
             last_pillar = pillar
 
         # Treat 'Scripted' (or blank status with a filled topic from a Form) as backlog
-        if status_lower == "scripted" or (status_lower == "" and topic):
+        if topic and status_lower in {"scripted", ""}:
             scripted_candidates.append({
                 "row_idx": row_idx,
                 "seed_id": seed_id,
@@ -253,24 +258,17 @@ def promote_next_scripted_seed() -> dict | None:
         print("[Sheets] No 'Scripted' rows available to promote in Topic_Queue.")
         return None
 
-    # Group candidates by pillar and pick the next pillar after last_pillar
+    # Use the actual most recently staged pillar when available.
+    last_pillar = get_last_staged_pillar() or last_pillar
     buckets: dict[str, list[dict]] = {}
     for item in scripted_candidates:
         buckets.setdefault(item["pillar"], []).append(item)
-
-    ordered_pillars = [p for p in PILLAR_ROTATION_ORDER if p in buckets]
-    for p in buckets:
-        if p not in ordered_pillars:
-            ordered_pillars.append(p)
-
-    if last_pillar in ordered_pillars:
-        start_idx = (ordered_pillars.index(last_pillar) + 1) % len(ordered_pillars)
-        ordered_pillars = ordered_pillars[start_idx:] + ordered_pillars[:start_idx]
+    ordered_pillars = _ordered_candidate_pillars(buckets, last_pillar)
 
     chosen = buckets[ordered_pillars[0]][0]
 
     # Backfill Seed_ID if a Google Form submission left it blank
-    if seed_col is not None and not all_values[chosen["row_idx"] - 1][seed_col].strip():
+    if seed_col is not None and not (all_values[chosen["row_idx"] - 1] + [""] * len(norm_headers))[seed_col].strip():
         ws.update_cell(chosen["row_idx"], seed_col + 1, chosen["seed_id"])
 
     ws.update_cell(chosen["row_idx"], status_col + 1, "Queued")
@@ -310,10 +308,12 @@ def fetch_queued_seeds(use_local: bool = False) -> list[dict]:
         seed["seed_id"] = _get_first(row_map, "seed_id", "id", default=f"SEED-{row_idx - 1:03d}")
         seed["target_week"] = _get_first(row_map, "target_week", "week")
         seed["pillar"] = _get_first(row_map, "pillar", "category", default="Applied AI Engineering")
-        seed["topic"] = _get_first(row_map, "topic", "title", "core_topic", "subject", "raw_idea")
-        seed["raw_idea"] = _get_first(row_map, "raw_idea", "topic", "title", "core_topic", "subject")
-        seed["angle"] = _get_first(row_map, "angle", "thesis", "core_thesis", "notes")
-        seed["core_thesis"] = _get_first(row_map, "core_thesis", "angle", "thesis", "notes")
+        seed["topic"] = _get_first(row_map, "raw_idea_or_link", "topic", "title", "core_topic", "subject", "raw_idea")
+        seed["raw_idea"] = seed["topic"]
+        seed["angle"] = _get_first(row_map, "core_thesis_angle", "angle", "thesis", "core_thesis", "notes")
+        seed["core_thesis"] = seed["angle"]
+        if not seed["topic"]:
+            raise RuntimeError(f"Queued seed {seed['seed_id']} has no topic. Refusing to generate generic content.")
         queued.append(seed)
 
     return queued
@@ -346,6 +346,40 @@ def update_topic_queue_status(seed_id: str, new_status: str = "Published") -> No
         print(f"[Sheets] Warning: could not update Topic_Queue status for {seed_id}: {exc}")
 
 
+def _staging_header(all_values: list[list[str]]) -> tuple[int, list[str]]:
+    """Find the actual staging table, not the dashboard summary above it."""
+    for row_idx, row in enumerate(all_values[:20], start=1):
+        headers = [_normalize_key(h) for h in row]
+        if {"asset_id", "seed_id"}.issubset(headers) and (
+            "approval_status" in headers or "status" in headers
+        ):
+            return row_idx, list(row)
+    raise RuntimeError("Staging_Review_Hub has no recognised asset header row.")
+
+
+def get_last_staged_pillar() -> str:
+    ws = _open_spreadsheet().worksheet("Staging_Review_Hub")
+    values = ws.get_all_values()
+    if not values:
+        return ""
+    header_row, raw_headers = _staging_header(values)
+    headers = [_normalize_key(h) for h in raw_headers]
+    for row in reversed(values[header_row:]):
+        cells = dict(zip(headers, row))
+        if _get_first(cells, "asset_id") and _get_first(cells, "pillar"):
+            return _get_first(cells, "pillar")
+    return ""
+
+
+def _ordered_candidate_pillars(buckets: dict, last_pillar: str) -> list[str]:
+    order = list(PILLAR_ROTATION_ORDER)
+    order.extend(p for p in buckets if p not in order)
+    if last_pillar in order:
+        index = order.index(last_pillar) + 1
+        order = order[index:] + order[:index]
+    return [p for p in order if p in buckets]
+
+
 def push_generated_asset(
     seed: dict,
     pack,
@@ -373,17 +407,21 @@ def push_generated_asset(
         raw_headers = list(DEFAULT_STAGING_HEADERS)
         ws.update([raw_headers], range_name="A1")
         all_values = [raw_headers]
+        header_row = 1
     else:
-        raw_headers = list(all_values[0])
+        header_row, raw_headers = _staging_header(all_values)
 
+    # Exclude trailing blank columns so the new field goes beside the table.
+    while raw_headers and not raw_headers[-1].strip():
+        raw_headers.pop()
     norm_headers = [_normalize_key(h) for h in raw_headers]
     if "slide_direct_urls" not in norm_headers:
         raw_headers.append("Slide_Direct_URLs")
         norm_headers.append("slide_direct_urls")
-        ws.update_cell(1, len(raw_headers), "Slide_Direct_URLs")
+        ws.update_cell(header_row, len(raw_headers), "Slide_Direct_URLs")
 
     asset_col = next((i for i, h in enumerate(norm_headers) if h in {"asset_id", "id"}), 0)
-    existing_ids = [r[asset_col] for r in all_values[1:] if asset_col < len(r)]
+    existing_ids = [r[asset_col] for r in all_values[header_row:] if asset_col < len(r)]
     asset_id = _next_asset_id(existing_ids)
 
     field_values = {
@@ -396,9 +434,14 @@ def push_generated_asset(
         "hook_title": str(getattr(pack, "hook_title", "")),
         "title": str(getattr(pack, "hook_title", "")),
         "linkedin_post": str(getattr(pack, "linkedin_post", "")),
+        "linkedin_post_draft": str(getattr(pack, "linkedin_post", "")),
         "instagram_caption": str(getattr(pack, "instagram_caption", "")),
         "x_thread": json.dumps(x_thread_list, ensure_ascii=False),
+        "x_thread_draft": json.dumps(x_thread_list, ensure_ascii=False),
         "pdf_ref": str(pdf_ref),
+        "carousel_pdf_path": str(pdf_ref),
+        "video_script_path": str(paths.get("script_path", "")),
+        "publish_date": datetime.now(timezone.utc).date().isoformat() if approval_status == "Published" else "",
         "pdf_url": str(pdf_ref),
         "drive_url": str(pdf_ref),
         "folder_url": str(drive_info.get("folder_url", "")) if isinstance(drive_info, dict) else "",
@@ -408,8 +451,8 @@ def push_generated_asset(
     }
 
     new_row = [field_values.get(norm_h, "") for norm_h in norm_headers]
-    ws.append_row(new_row, value_input_option="USER_ENTERED")
     new_row_idx = len(all_values) + 1
+    ws.update([new_row], range_name=f"A{new_row_idx}", value_input_option="RAW")
 
     queue_status = "Published" if approval_status == "Published" else "Generated"
     update_topic_queue_status(str(seed.get("seed_id", "")), new_status=queue_status)
@@ -424,17 +467,18 @@ def fetch_approved_staging_rows() -> list[dict]:
     if len(all_values) < 2:
         return []
 
-    norm_headers = [_normalize_key(h) for h in all_values[0]]
+    header_row, raw_headers = _staging_header(all_values)
+    norm_headers = [_normalize_key(h) for h in raw_headers]
     approved = []
 
-    for row_idx, row in enumerate(all_values[1:], start=2):
+    for row_idx, row in enumerate(all_values[header_row:], start=header_row + 1):
         padded = row + [""] * (len(norm_headers) - len(row))
         row_map = dict(zip(norm_headers, padded))
         status = _get_first(row_map, "approval_status", "status")
         if status.lower() != "approved":
             continue
 
-        raw_x = _get_first(row_map, "x_thread", "twitter_thread")
+        raw_x = _get_first(row_map, "x_thread_draft", "x_thread", "twitter_thread")
         x_thread = _parse_str_list(raw_x, split_pattern=r"\n---+\n|\n\n+")
 
         raw_slides = _get_first(row_map, "slide_direct_urls", "slide_urls", "instagram_slides")
@@ -450,10 +494,10 @@ def fetch_approved_staging_rows() -> list[dict]:
             "target_week": _get_first(row_map, "target_week", "week"),
             "pillar": _get_first(row_map, "pillar"),
             "hook_title": _get_first(row_map, "hook_title", "title"),
-            "linkedin_post": _get_first(row_map, "linkedin_post"),
+            "linkedin_post": _get_first(row_map, "linkedin_post_draft", "linkedin_post"),
             "instagram_caption": _get_first(row_map, "instagram_caption"),
             "x_thread": x_thread,
-            "pdf_ref": _get_first(row_map, "pdf_ref", "pdf_url", "drive_url"),
+            "pdf_ref": _get_first(row_map, "carousel_pdf_path", "pdf_ref", "pdf_url", "drive_url"),
             "slide_direct_urls": slide_direct_urls,
         })
 
@@ -463,7 +507,9 @@ def fetch_approved_staging_rows() -> list[dict]:
 def mark_staging_row_published(row_idx: int, status_text: str = "Published") -> None:
     sh = _open_spreadsheet()
     ws = sh.worksheet("Staging_Review_Hub")
-    headers = ws.row_values(1)
+    header_row, headers = _staging_header(ws.get_all_values())
+    if row_idx <= header_row:
+        raise RuntimeError("Cannot publish a staging header or dashboard row.")
     norm_headers = [_normalize_key(h) for h in headers]
     status_col = next(
         (i for i, h in enumerate(norm_headers) if h in {"approval_status", "status"}),
@@ -472,3 +518,5 @@ def mark_staging_row_published(row_idx: int, status_text: str = "Published") -> 
     if status_col is None:
         raise RuntimeError("Could not find Approval_Status or Status column in Staging_Review_Hub.")
     ws.update_cell(row_idx, status_col + 1, status_text)
+    if status_text == "Published" and "publish_date" in norm_headers:
+        ws.update_cell(row_idx, norm_headers.index("publish_date") + 1, datetime.now(timezone.utc).date().isoformat())
