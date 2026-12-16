@@ -16,6 +16,8 @@ VOICE & POSITIONING RULES:
 def build_generation_prompt(seed: dict, trending_hashtags: dict | None = None) -> str:
     raw_idea = (seed.get("raw_idea") or seed.get("topic") or "").strip()
     core_thesis = (seed.get("core_thesis") or seed.get("angle") or "").strip()
+    if not raw_idea:
+        raise ValueError(f"Seed {seed.get('seed_id', 'unknown')} has no topic; refusing to generate generic content.")
 
     trends = trending_hashtags or {}
     li_tags = " ".join(trends.get("linkedin", [])[:5]).strip()
