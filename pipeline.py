@@ -15,6 +15,8 @@ from render_assets import render_pack_to_disk
 from cloud_storage import upload_pack_to_drive
 from sheets_sync import (
     get_topic_queue_snapshot,
+    get_last_staged_pillar,
+    _ordered_candidate_pillars,
     append_scripted_seeds,
     promote_next_scripted_seed,
     fetch_queued_seeds,
@@ -272,23 +274,7 @@ def _get_last_processed_pillar(use_local: bool = False) -> str:
     """Read the most recent pillar from Staging_Review_Hub so daily rotation never repeats back-to-back."""
     if use_local:
         return ""
-    sheet_id = os.getenv("GOOGLE_SHEET_ID", "").strip()
-    sa_path = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
-    if not sheet_id or not sa_path or not os.path.exists(sa_path):
-        return ""
-    try:
-        import gspread
-
-        gc = gspread.service_account(filename=sa_path)
-        ws = gc.open_by_key(sheet_id).worksheet("Staging_Review_Hub")
-        records = ws.get_all_records()
-        for row in reversed(records):
-            pillar = _get_field(row, "pillar", "Pillar")
-            if pillar:
-                return pillar
-    except Exception:
-        return ""
-    return ""
+    return get_last_staged_pillar()
 
 
 def select_rotated_seeds(queued_seeds: list, last_pillar: str = "", limit: int = 1) -> list:
@@ -304,14 +290,7 @@ def select_rotated_seeds(queued_seeds: list, last_pillar: str = "", limit: int =
         pillar = _get_field(seed, "pillar", "Pillar", "category", "Category") or "General"
         buckets.setdefault(pillar, []).append(seed)
 
-    ordered_pillars = [p for p in PILLAR_ROTATION_ORDER if p in buckets]
-    for p in buckets:
-        if p not in ordered_pillars:
-            ordered_pillars.append(p)
-
-    if last_pillar in ordered_pillars:
-        start_idx = (ordered_pillars.index(last_pillar) + 1) % len(ordered_pillars)
-        ordered_pillars = ordered_pillars[start_idx:] + ordered_pillars[:start_idx]
+    ordered_pillars = _ordered_candidate_pillars(buckets, last_pillar)
 
     selected = []
     while len(selected) < limit and any(buckets.values()):
