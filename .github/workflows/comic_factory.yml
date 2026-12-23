@@ -1,0 +1,65 @@
+name: Chronicles of a GIS Dev (Saturday)
+
+on:
+  schedule:
+    # 11:00 Africa/Lagos, after the regular daily factory.
+    - cron: "0 10 * * 6"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Dry run (private asset validation) or publish approved comic"
+        type: choice
+        options: [dry_run, publish]
+        default: dry_run
+        required: true
+
+concurrency:
+  group: comic-factory-saturday
+  cancel-in-progress: false
+
+jobs:
+  comic-factory:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install isolated comic dependencies
+        run: pip install gspread google-auth google-api-python-client requests requests-oauthlib
+      - name: Run safety tests
+        run: python -m unittest test_comic_pipeline -v
+      - name: Write Sheets credentials
+        env:
+          SA_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if [ -n "$SA_JSON" ]; then
+            printf '%s' "$SA_JSON" > comic_service_account.json
+          fi
+      - name: Check or publish Saturday comic
+        env:
+          COMIC_PUBLISH_ENABLED: ${{ vars.COMIC_PUBLISH_ENABLED }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: comic_service_account.json
+          GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
+          GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+          GOOGLE_OAUTH_REFRESH_TOKEN: ${{ secrets.GOOGLE_OAUTH_REFRESH_TOKEN }}
+          LINKEDIN_ACCESS_TOKEN: ${{ secrets.LINKEDIN_ACCESS_TOKEN }}
+          LINKEDIN_PERSON_URN: ${{ secrets.LINKEDIN_PERSON_URN }}
+          LINKEDIN_API_VERSION: ${{ secrets.LINKEDIN_API_VERSION }}
+          INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
+          INSTAGRAM_USER_ID: ${{ secrets.INSTAGRAM_USER_ID }}
+          INSTAGRAM_GRAPH_VERSION: ${{ secrets.INSTAGRAM_GRAPH_VERSION }}
+          IMGBB_API_KEY: ${{ secrets.IMGBB_API_KEY }}
+          COMIC_MODE: ${{ inputs.mode || 'publish' }}
+        run: |
+          if [ "$COMIC_MODE" = "publish" ] && [ "$COMIC_PUBLISH_ENABLED" = "true" ]; then
+            python comic_pipeline.py --publish
+          else
+            python comic_pipeline.py --verify-assets
+          fi
+      - name: Remove credentials
+        if: always()
+        run: rm -f comic_service_account.json
