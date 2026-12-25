@@ -2,8 +2,8 @@ name: Chronicles of a GIS Dev (Saturday)
 
 on:
   schedule:
-    # 11:00 Africa/Lagos, after the regular daily factory.
-    - cron: "0 10 * * 6"
+    # 09:00 Africa/Lagos (08:00 UTC), separate comic workflow.
+    - cron: "0 8 * * 6"
   workflow_dispatch:
     inputs:
       mode:
