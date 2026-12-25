@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Dry run (private asset validation) or publish approved comic"
+        description: "Private asset validation, read-only connection check, or publish approved comic"
         type: choice
-        options: [dry_run, publish]
+        options: [dry_run, check_connections, publish]
         default: dry_run
         required: true
 
@@ -55,7 +55,57 @@ jobs:
           IMGBB_API_KEY: ${{ secrets.IMGBB_API_KEY }}
           COMIC_MODE: ${{ inputs.mode || 'publish' }}
         run: |
-          if [ "$COMIC_MODE" = "publish" ] && [ "$COMIC_PUBLISH_ENABLED" = "true" ]; then
+          if [ "$COMIC_MODE" = "check_connections" ]; then
+            python - <<'PY'
+          import os, re, requests, sys
+
+          def value(key):
+              return os.environ.get(key, "").strip()
+
+          def get(label, url, token, params=None):
+              try:
+                  r = requests.get(url, headers={"Authorization": "Bearer " + token},
+                                   params=params, timeout=25, allow_redirects=False)
+                  print(f"{label}: HTTP {r.status_code}")
+                  if r.status_code != 200:
+                      return None
+                  return r.json()
+              except Exception as exc:
+                  print(f"{label}: {type(exc).__name__}")
+                  return None
+
+          ok = True
+          tk, urn = value("LINKEDIN_ACCESS_TOKEN"), value("LINKEDIN_PERSON_URN")
+          if tk and urn:
+              li = get("LinkedIn account", "https://api.linkedin.com/v2/userinfo", tk)
+              match = bool(li and li.get("sub") and urn == "urn:li:person:" + li["sub"])
+              print("LinkedIn configured author matches token:", match)
+              ok = ok and match
+          else:
+              print("LinkedIn credentials missing")
+              ok = False
+
+          tk, uid = value("INSTAGRAM_ACCESS_TOKEN"), value("INSTAGRAM_USER_ID")
+          ver = value("INSTAGRAM_GRAPH_VERSION") or "v26.0"
+          if tk and re.fullmatch(r"[0-9]+", uid) and re.fullmatch(r"v[0-9]+[.][0-9]+", ver):
+              base = f"https://graph.facebook.com/{ver}/{uid}"
+              ig = get("Instagram account", base, tk, {"fields": "id,username"})
+              match = bool(ig and str(ig.get("id")) == uid and ig.get("username"))
+              print("Instagram configured account matches token:", match)
+              quota = get("Instagram publishing limit", base + "/content_publishing_limit",
+                          tk, {"fields": "quota_usage"})
+              ok = ok and match and bool(quota and isinstance(quota.get("data"), list))
+          else:
+              print("Instagram credentials or API version missing/invalid")
+              ok = False
+
+          host = bool(value("IMGBB_API_KEY"))
+          print("Image hosting key configured (not uploaded or tested):", host)
+          ok = ok and host
+          print("Read-only connection check:", "PASS" if ok else "FAIL")
+          sys.exit(0 if ok else 1)
+          PY
+          elif [ "$COMIC_MODE" = "publish" ] && [ "$COMIC_PUBLISH_ENABLED" = "true" ]; then
             python comic_pipeline.py --publish
           else
             python comic_pipeline.py --verify-assets
