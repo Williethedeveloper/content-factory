@@ -116,5 +116,45 @@ class ComicQueueTests(unittest.TestCase):
         self.assertEqual(ws.writes, [])
 
 
+
+class ComicDriveAuthTests(unittest.TestCase):
+    def test_service_account_readonly_even_when_personal_oauth_is_set(self):
+        import os
+        import sys
+        import types
+        from unittest.mock import Mock, patch
+        from comic_pipeline import _get_comic_drive_service
+
+        credentials_module = types.ModuleType("google.oauth2.service_account")
+        credentials_module.Credentials = Mock()
+        discovery_module = types.ModuleType("googleapiclient.discovery")
+        discovery_module.build = Mock()
+        modules = {
+            "google": types.ModuleType("google"),
+            "google.oauth2": types.ModuleType("google.oauth2"),
+            "google.oauth2.service_account": credentials_module,
+            "googleapiclient": types.ModuleType("googleapiclient"),
+            "googleapiclient.discovery": discovery_module,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            credential_path = Path(tmp) / "service-account.json"
+            credential_path.touch()
+            with patch.dict(sys.modules, modules), patch.dict(os.environ, {
+                "GOOGLE_SERVICE_ACCOUNT_JSON": str(credential_path),
+                "GOOGLE_OAUTH_CLIENT_ID": "unused",
+                "GOOGLE_OAUTH_CLIENT_SECRET": "unused",
+                "GOOGLE_OAUTH_REFRESH_TOKEN": "unused",
+            }):
+                result = _get_comic_drive_service()
+            credentials_module.Credentials.from_service_account_file.assert_called_once_with(
+                str(credential_path), scopes=["https://www.googleapis.com/auth/drive.readonly"]
+            )
+            discovery_module.build.assert_called_once_with(
+                "drive", "v3", credentials=credentials_module.Credentials.from_service_account_file.return_value,
+                cache_discovery=False,
+            )
+            self.assertIs(result, discovery_module.build.return_value)
+
+
 if __name__ == "__main__":
     unittest.main()
