@@ -125,13 +125,26 @@ def unpack_assets(zip_path, folder, count):
     return folder / expected[0], [folder / name for name in expected[1:]]
 
 
+def _get_comic_drive_service():
+    """Use the existing Sheets service account with read-only Drive scope.
+
+    Never refresh personal OAuth here: comics only read private, preapproved
+    publishing packs, and the daily factory's credential path is independent.
+    """
+    from google.oauth2.service_account import Credentials
+    from googleapiclient.discovery import build
+    creds_path = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    if not creds_path or not Path(creds_path).is_file():
+        raise RuntimeError("Comic Drive service account credentials unavailable")
+    creds = Credentials.from_service_account_file(
+        creds_path, scopes=["https://www.googleapis.com/auth/drive.readonly"]
+    )
+    return build("drive", "v3", credentials=creds, cache_discovery=False)
+
+
 def download_pack(file_id, destination):
-    # Reuse the repository's authenticated Drive client, no permission changes.
-    from cloud_storage import _get_drive_service
     from googleapiclient.http import MediaIoBaseDownload
-    service, _ = _get_drive_service()
-    if service is None:
-        raise RuntimeError("No authorized Drive client")
+    service = _get_comic_drive_service()
     meta = service.files().get(
         fileId=file_id, fields="mimeType,size,trashed", supportsAllDrives=True
     ).execute()
